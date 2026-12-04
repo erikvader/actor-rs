@@ -1,3 +1,13 @@
+// NOTE: The naming convention for an actor is to name the module after the actor, call it X, and
+// within each module there is one struct also called X, with everything else related to it prefixed
+// with X, like XError, XEgg, etc. I did this so each item in a module can be imported directly
+// without their origin being ambigous. If nothing was prefixed with X, then the module itself would
+// need to be imported to differeniate between, for example, different eggs, and I didn't think that
+// was the best choice in this case. It otherwise seems that the rust ecosystem prefers the latter
+// approach, but I think it would be too verbose for the normal case of passing addresses around.
+
+// TODO: some of these are pulling in additional dependencies, so maybe split these (or each) to
+// their own crate(s) to slim down on dependencies?
 pub mod adhoc;
 pub mod logger;
 pub mod process;

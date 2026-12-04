@@ -1,4 +1,6 @@
+use crate::priority_channel as channel;
 use crate::{
+    Prio,
     actor::{
         id_generator::{Id, IdGenerator},
         unsafe_wrapper::UnsafeSendWrapper,
@@ -10,7 +12,6 @@ use crate::{
     signals::{ActorGuard, SigRegistry, StageGuard},
     stream_utils::{YieldPolicy, yield_guard},
 };
-use async_channel as channel;
 use async_executor::LocalExecutor;
 use async_io::block_on;
 use futures_core::future::LocalBoxFuture;
@@ -105,21 +106,21 @@ pub trait Actor: Sized + 'static {
         reason = "i don't really understand what this is complaining about"
     )]
     #[expect(unused_variables, reason = "the default is a noop")]
-    async fn enter(&mut self, ctl: &mut Control<Self>) {}
+    async fn enter(&mut self, ctl: &mut EnterControl<'_, Self>) {}
 
     #[expect(
         async_fn_in_trait,
         reason = "i don't really understand what this is complaining about"
     )]
     #[expect(unused_variables, reason = "the default is a noop")]
-    async fn leave(self, ctl: &mut Control<Self>) {}
+    async fn leave(self, ctl: &mut LeaveControl<'_, Self>) {}
 
     #[expect(
         async_fn_in_trait,
         reason = "i don't really understand what this is complaining about"
     )]
     #[expect(unused_variables, reason = "the default is a noop")]
-    async fn mailbox_eof(&mut self, ctl: &mut Control<Self>) {
+    async fn mailbox_eof(&mut self, ctl: &mut EofControl<'_, Self>) {
         trace!("Mailbox EOF");
     }
 }
@@ -144,7 +145,7 @@ pub trait Hatchable: Sized + 'static {
     )]
     async fn hatch(
         self,
-        ctl: &mut PreControl<'_, Self::Actor>,
+        ctl: &mut HatchControl<'_, Self::Actor>,
     ) -> Result<Self::Actor, actor_collect!(Self::Actor)>;
 }
 
@@ -160,7 +161,7 @@ macro_rules! self_hatched {
 
             async fn hatch(
                 self,
-                _ctl: &mut $crate::actor::PreControl<'_, Self::Actor>,
+                _ctl: &mut $crate::actor::HatchControl<'_, Self::Actor>,
             ) -> std::result::Result<Self::Actor, $crate::actor_collect!(Self::Actor)> {
                 Ok(self)
             }
@@ -179,114 +180,350 @@ impl Actor for DummyActor {
 }
 self_hatched!(DummyActor, "dummy");
 
-trait Controllable<A: Actor> {
-    fn add_bg_job(&mut self, job: BoxedJob<A>);
-    fn actor_span(&self) -> Span;
-}
+use control::BaseControl;
+pub use control::{
+    EnterControl, EofControl, HatchControl, JobControl, LeaveControl, ReceiveControl,
+};
+mod control {
+    use super::*;
 
-/// A way for a soon-to-be-spawned actor to add jobs and stuff that will start when eventually
-/// spawned.
-pub struct PreControl<'a, A: Actor> {
-    ctl: &'a mut Control<A>,
-    pre_summons: Vec<LocalBoxFuture<'static, ()>>,
-    aux: A::Aux,
-}
-
-impl<'a, A: Actor> Controllable<A> for PreControl<'a, A> {
-    fn add_bg_job(&mut self, job: BoxedJob<A>) {
-        self.ctl.add_bg_job(job);
+    /// A way for a live actor to communicate with its event loop.
+    pub(super) struct BaseControl<A: Actor> {
+        corpse: A::Corpse,
+        // NOTE: this could probably be a 'a, but I don't think i want that anyways. I think it would
+        // pretty much mean all actors can borrow stack data from the main function.
+        // NOTE: weak so the executor can drop itself even if there are actors still alive
+        ex: Weak<LocalExecutor<'static>>,
+        // NOTE: weak so the actor doesn't keep itself alive
+        home: WeakAddress<A>,
+        drain_mailbox: bool,
+        // NOTE: this is unfortunately returng three boxed dyn traits in a row, which is not ideal.
+        // It helps though, a little, that Box<()> doesn't actually allocate anything. It's possible
+        // to reduce the number of boxes by implementing the async fn in the dyn trait as a poll
+        // function instead of returning a boxed future, but that is a lot more complicated since
+        // the state machine has to be written from scratch. It also doesn't help in this case
+        // unfortunately, because async fns it awaits has to be boxed anyways...
+        bg_jobs: FuturesUnordered<BoxedJob<A>>,
+        idgen: IdGenerator,
+        thread_root_span: Span,
+        actor_span: Span,
+        _signal_guard: Option<ActorGuard>,
+        // HACK: these are last so they are dropped last, right before the task terminates. The actor is
+        // as dead as possible as this point. The absolute best thing would be to track the task handle
+        // itself, but that wasn't as easy. I tried to share the task handle using shared from
+        // futures_util, but that required the error to be send, or sync or whatever it was, because it
+        // used Arc internally, this would have been the optimal solution otherwise. So right now it's a
+        // little weird, the return value from exiting is available before aliveness checks (whether the
+        // sender is dropped or not), and all of that happens before the task has exited. I don't think
+        // this will matter at all in the end, but it's annoying to know that this discrepancy exists
+        // and could cause problems, potentially. The real solution is maybe to create a shared future
+        // that doesn't require send/sync, or to take the Watch type from tokio or something.
+        actor_rune: Rune,
+        // TODO: should be renamed to status send?
+        exit_send: ExitSend<actor_error!(A)>,
     }
 
-    fn actor_span(&self) -> Span {
-        self.ctl.actor_span.clone()
-    }
-}
+    impl<A: Actor> BaseControl<A> {
+        fn ex(&self) -> Rc<LocalExecutor<'static>> {
+            self.ex
+                .upgrade()
+                .expect("the executor is always alive here, it's what is running this function")
+        }
 
-impl<'a, A: Actor> PreControl<'a, A> {
-    fn new(ctl: &'a mut Control<A>, aux: A::Aux) -> Self {
-        Self {
-            ctl,
-            pre_summons: Vec::new(),
-            aux,
+        fn actor_builder<P2>(&self) -> ActorBuilder<P2>
+        where
+            P2: Hatchable,
+        {
+            ActorBuilder::new(
+                self.ex(),
+                self.actor_rune.clone(),
+                self.idgen.clone(),
+                self.thread_root_span.clone(),
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "it's private, it's fine, I guess"
+        )]
+        pub(super) fn new(
+            ex: Weak<LocalExecutor<'static>>,
+            rune: Rune,
+            home: WeakAddress<A>,
+            idgen: IdGenerator,
+            thread_root_span: Span,
+            actor_span: Span,
+            exit_send: ExitSend<actor_error!(A)>,
+            signal_guard: Option<ActorGuard>,
+        ) -> Self {
+            Self {
+                ex,
+                actor_rune: rune,
+                home,
+                bg_jobs: FuturesUnordered::new(),
+                drain_mailbox: false,
+                idgen,
+                thread_root_span,
+                actor_span,
+                exit_send,
+                _signal_guard: signal_guard,
+                corpse: Default::default(),
+            }
+        }
+
+        fn close_mailbox(&mut self) {
+            if self.home.close() {
+                trace!("Closed the mailbox");
+            }
+        }
+
+        fn close_and_clear_mailbox(&mut self) {
+            self.close_mailbox();
+            trace!("Draining the mailbox");
+            self.drain_mailbox = true;
+        }
+
+        fn self_address(&self) -> Address<A> {
+            self.home.upgrade()
+        }
+
+        fn corpse_mut(&mut self) -> &mut A::Corpse {
+            &mut self.corpse
+        }
+
+        pub(super) fn take_corpse(&mut self) -> A::Corpse {
+            std::mem::take(&mut self.corpse)
+        }
+
+        pub(super) fn send_state(
+            &self,
+            state: State<actor_error!(A)>,
+        ) -> Result<(), async_watch::error::SendError<State<actor_error!(A)>>> {
+            self.exit_send.send(state)
+        }
+
+        pub(super) fn is_draining_mailbox(&self) -> bool {
+            self.drain_mailbox
+        }
+
+        pub(super) fn bg_jobs(&mut self) -> &mut FuturesUnordered<BoxedJob<A>> {
+            &mut self.bg_jobs
         }
     }
 
-    fn finish(mut self) {
-        trace!("Starting {} pre summons", self.pre_summons.len());
-        let ex = self.ctl.ex();
-        for fut in self.pre_summons.drain(..) {
-            ex.spawn(fut).detach();
+    macro_rules! cap_summon {
+        ($facade:ident) => {
+            impl<'a, A: Actor> $facade<'a, A> {
+                pub fn summon<P2>(
+                    &mut self,
+                    actor: impl Spawnable<P2>,
+                ) -> Attachment<'_, A, P2::Actor>
+                where
+                    P2: Hatchable,
+                {
+                    let adr = self.ctl.actor_builder().spawn(actor);
+                    Attachment::new(adr, self)
+                }
+            }
+        };
+    }
+
+    macro_rules! cap_new {
+        ($facade:ident) => {
+            impl<'a, A: Actor> $facade<'a, A> {
+                pub(super) fn new(ctl: &'a mut BaseControl<A>) -> Self {
+                    Self { ctl }
+                }
+            }
+        };
+    }
+
+    macro_rules! cap_self_address {
+        ($facade:ident; $adr:ident => $body:block) => {
+            impl<'a, A: Actor> $facade<'a, A> {
+                pub fn self_address(&self) -> Address<A> {
+                    let $adr = self.ctl.self_address();
+                    $body
+                    $adr
+                }
+            }
+        };
+        ($facade:ident) => {
+            cap_self_address!($facade; adr => {});
+        };
+    }
+
+    macro_rules! cap_job_starter {
+        ($facade:ident) => {
+            impl<A: Actor> bg_job::JobStarterPriv<A> for $facade<'_, A> {
+                fn add_bg_job(&mut self, job: BoxedJob<A>) {
+                    self.ctl.bg_jobs.push(job);
+                }
+
+                fn actor_span(&self) -> Span {
+                    self.ctl.actor_span.clone()
+                }
+            }
+        };
+    }
+
+    macro_rules! cap_corpse {
+        ($facade:ident) => {
+            impl<'a, A: Actor> $facade<'a, A> {
+                pub fn corpse_mut(&mut self) -> &mut A::Corpse {
+                    self.ctl.corpse_mut()
+                }
+            }
+        };
+    }
+
+    macro_rules! cap_close_mailbox {
+        ($facade:ident) => {
+            impl<'a, A: Actor> $facade<'a, A> {
+                pub fn close_mailbox(&mut self) {
+                    self.ctl.close_mailbox()
+                }
+
+                pub fn close_and_clear_mailbox(&mut self) {
+                    self.ctl.close_and_clear_mailbox()
+                }
+            }
+        };
+    }
+
+    /// The handle for when an actor just started
+    pub struct EnterControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+    }
+    cap_new!(EnterControl);
+    cap_summon!(EnterControl);
+    cap_job_starter!(EnterControl);
+    cap_self_address!(EnterControl; adr => {
+        debug_assert!(
+            !adr.is_implicitly_closed(),
+            "there is not way for the \
+             channel to be implcitilyt closed at this point"
+        )
+    });
+
+    /// The handle when an actor is exiting
+    pub struct LeaveControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+    }
+    cap_new!(LeaveControl);
+    cap_self_address!(LeaveControl; adr => {
+        debug_assert!(
+            adr.is_closed(),
+            "the actor is dead at this point, the address must be closed"
+        )
+    });
+    cap_corpse!(LeaveControl);
+
+    /// The handle when the mailbox is empty for good
+    pub struct EofControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+    }
+    cap_new!(EofControl);
+    cap_self_address!(EofControl; adr => {
+        debug_assert!(
+            adr.is_closed(),
+            "it must be closed at this point, \
+             that's the whole purpose of this callback"
+        )
+    });
+    cap_corpse!(EofControl);
+
+    /// The handle for received deliveries/messages.
+    pub struct ReceiveControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+    }
+    cap_new!(ReceiveControl);
+    cap_self_address!(ReceiveControl; adr => {
+        // NOTE: this is logically equivalent (i have checked on pen and paper) to is_closed =>
+        // is_explicitly_closed, which is easier to understand imho
+        debug_assert!(
+            !adr.is_implicitly_closed(),
+            "there is no way for to the channel to have \
+             been implicitly closed at this point, bug!"
+        );
+    });
+    cap_corpse!(ReceiveControl);
+    cap_close_mailbox!(ReceiveControl);
+    cap_summon!(ReceiveControl);
+    cap_job_starter!(ReceiveControl);
+
+    // NOTE: This can't provide the current actor's address without always keeping the mailbox open,
+    // even when not desired. So instead there are no such guarantees, so each bg job has to pass
+    // the home address around in their closures if they want to use it. This could still have the
+    // self_address method, but that would give the impression that it can always return a valid
+    // address, which it can't.
+    /// The handle bg jobs has to the actor loop.
+    pub struct JobControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+    }
+    cap_new!(JobControl);
+    cap_corpse!(JobControl);
+    cap_close_mailbox!(JobControl);
+    cap_summon!(JobControl);
+    cap_job_starter!(JobControl);
+
+    /// A way for a soon-to-be-spawned actor to add jobs and stuff that will start when eventually
+    /// spawned.
+    pub struct HatchControl<'a, A: Actor> {
+        ctl: &'a mut BaseControl<A>,
+        pre_summons: Vec<LocalBoxFuture<'static, ()>>,
+        aux: A::Aux,
+    }
+    cap_self_address!(HatchControl; adr => {
+        debug_assert!(
+            !adr.is_implicitly_closed(),
+            "there is no way for to the channel \
+             to have been implicitly closed at \
+             this point, bug!"
+        );
+    });
+    cap_job_starter!(HatchControl);
+
+    impl<'a, A: Actor> HatchControl<'a, A> {
+        pub(super) fn new(ctl: &'a mut BaseControl<A>, aux: A::Aux) -> Self {
+            Self {
+                ctl,
+                pre_summons: Vec::new(),
+                aux,
+            }
+        }
+
+        pub(super) fn finish(mut self) {
+            trace!("Starting {} pre summons", self.pre_summons.len());
+            let ex = self.ctl.ex();
+            for fut in self.pre_summons.drain(..) {
+                ex.spawn(fut).detach();
+            }
+        }
+
+        pub fn summon<P2>(&mut self, actor: impl Spawnable<P2>) -> Attachment<'_, A, P2::Actor>
+        where
+            P2: Hatchable,
+        {
+            let (fut, adr) = self.ctl.actor_builder().no_spawn(actor);
+            self.pre_summons.push(fut.boxed_local());
+            Attachment::new(adr, self)
+        }
+
+        pub fn aux_ref(&self) -> &A::Aux {
+            &self.aux
         }
     }
 
-    pub fn pre_summon<P2>(&mut self, actor: impl Spawnable<P2>) -> Attachment<'_, A, P2::Actor>
-    where
-        P2: Hatchable,
-    {
-        let (fut, adr) = self.ctl.actor_builder().no_spawn(actor);
-        self.pre_summons.push(fut.boxed_local());
-        Attachment::new(adr, self)
-    }
-
-    pub fn aux_ref(&self) -> &A::Aux {
-        &self.aux
-    }
-}
-
-impl<'a, A: Actor> Drop for PreControl<'a, A> {
-    fn drop(&mut self) {
-        if !self.pre_summons.is_empty() {
-            debug!(
-                amount = self.pre_summons.len(),
-                "Dropped some summons without starting them"
-            );
+    impl<'a, A: Actor> Drop for HatchControl<'a, A> {
+        fn drop(&mut self) {
+            if !self.pre_summons.is_empty() {
+                debug!(
+                    amount = self.pre_summons.len(),
+                    "Dropped some summons without starting them"
+                );
+            }
         }
-    }
-}
-
-/// A way for a live actor to communicate with its event loop.
-pub struct Control<A: Actor> {
-    corpse: A::Corpse,
-    // NOTE: this could probably be a 'a, but I don't think i want that anyways. I think it would
-    // pretty much mean all actors can borrow stack data from the main function.
-    // NOTE: weak so the executor can drop itself even if there are actors still alive
-    ex: Weak<LocalExecutor<'static>>,
-    // NOTE: weak so the actor doesn't keep itself alive
-    home: WeakAddress<A>,
-    drain_mailbox: bool,
-    // NOTE: this is unfortunately returng three boxed dyn traits in a row, which is not ideal.
-    // It helps though, a little, that Box<()> doesn't actually allocate anything. It's possible
-    // to reduce the number of boxes by implementing the async fn in the dyn trait as a poll
-    // function instead of returning a boxed future, but that is a lot more complicated since
-    // the state machine has to be written from scratch. It also doesn't help in this case
-    // unfortunately, because async fns it awaits has to be boxed anyways...
-    bg_jobs: FuturesUnordered<BoxedJob<A>>,
-    idgen: IdGenerator,
-    thread_root_span: Span,
-    actor_span: Span,
-    _signal_guard: Option<ActorGuard>,
-    // HACK: these are last so they are dropped last, right before the task terminates. The actor is
-    // as dead as possible as this point. The absolute best thing would be to track the task handle
-    // itself, but that wasn't as easy. I tried to share the task handle using shared from
-    // futures_util, but that required the error to be send, or sync or whatever it was, because it
-    // used Arc internally, this would have been the optimal solution otherwise. So right now it's a
-    // little weird, the return value from exiting is available before aliveness checks (whether the
-    // sender is dropped or not), and all of that happens before the task has exited. I don't think
-    // this will matter at all in the end, but it's annoying to know that this discrepancy exists
-    // and could cause problems, potentially. The real solution is maybe to create a shared future
-    // that doesn't require send/sync, or to take the Watch type from tokio or something.
-    actor_rune: Rune,
-    // TODO: should be renamed to status send?
-    exit_send: ExitSend<actor_error!(A)>,
-}
-
-impl<A: Actor> Controllable<A> for Control<A> {
-    fn add_bg_job(&mut self, job: BoxedJob<A>) {
-        self.bg_jobs.push(job);
-    }
-
-    fn actor_span(&self) -> Span {
-        self.actor_span.clone()
     }
 }
 
@@ -369,7 +606,7 @@ mod builder {
         ) -> (AdrCore<P::Actor>, AdrRcv<P::Actor>) {
             match self.mailbox_size {
                 MailboxSize::Unbounded => AdrCore::unbounded(id, aux),
-                MailboxSize::Bounded(size) => AdrCore::bounded(id, size.get(), aux),
+                MailboxSize::Bounded(size) => AdrCore::bounded(id, size, aux),
             }
         }
 
@@ -416,7 +653,7 @@ mod builder {
             let root_span = Self::create_root_span(id).create_or(self.thread_root_span.clone());
             let span = spawnable.user_span(root_span);
 
-            let ctl = Control::new(
+            let ctl = BaseControl::new(
                 Rc::downgrade(&self.ex),
                 self.rune,
                 home.downgrade(),
@@ -432,8 +669,7 @@ mod builder {
             // cuz it gets entered twice, but i don't feel like that special case is worth worrying
             // about. This is of course only the case if the future is spawned as a task on an executor
             // that is blocked on its event loop where thread_root_span is active.
-            let fut =
-                actor_main(rcv, ctl, egg, home.clone(), self.yield_policy, aux).instrument(span);
+            let fut = actor_main(rcv, ctl, egg, self.yield_policy, aux).instrument(span);
             (fut, home)
         }
 
@@ -459,11 +695,11 @@ mod builder {
         // NOTE: this doesn't need to be generic, since everything is fine with this being local,
         // and this can always be upgraded to remote later.
         adr: Address<C>,
-        ctl: &'a mut dyn Controllable<A>,
+        ctl: &'a mut dyn bg_job::JobStarter<A>,
     }
 
     impl<'a, A: Actor, C: Actor> Attachment<'a, A, C> {
-        pub(super) fn new(adr: Address<C>, ctl: &'a mut dyn Controllable<A>) -> Self {
+        pub(super) fn new(adr: Address<C>, ctl: &'a mut dyn bg_job::JobStarter<A>) -> Self {
             Self { adr, ctl }
         }
 
@@ -494,7 +730,7 @@ mod builder {
                 let id = self.adr.id();
                 crate::deferred_span!(Level::ERROR, "log", wait.id = id)
             })
-            .start_dyn(self.ctl);
+            .start(self.ctl);
 
             self.adr
         }
@@ -522,7 +758,7 @@ mod builder {
                 let id = self.adr.id();
                 crate::deferred_span!(Level::ERROR, "aggregate", wait.id = id)
             })
-            .start_dyn(self.ctl);
+            .start(self.ctl);
 
             self.adr
         }
@@ -726,92 +962,6 @@ mod builder {
     }
 }
 
-impl<A: Actor> Control<A> {
-    fn ex(&self) -> Rc<LocalExecutor<'static>> {
-        self.ex
-            .upgrade()
-            .expect("the executor is always alive here, it's what is running this function")
-    }
-
-    fn actor_builder<P2>(&self) -> ActorBuilder<P2>
-    where
-        P2: Hatchable,
-    {
-        ActorBuilder::new(
-            self.ex(),
-            self.actor_rune.clone(),
-            self.idgen.clone(),
-            self.thread_root_span.clone(),
-        )
-    }
-    pub fn summon<P2>(&mut self, actor: impl Spawnable<P2>) -> Attachment<'_, A, P2::Actor>
-    where
-        P2: Hatchable,
-    {
-        let adr = self.actor_builder().spawn(actor);
-        Attachment::new(adr, self)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "it's private, it's fine, I guess"
-    )]
-    fn new(
-        ex: Weak<LocalExecutor<'static>>,
-        rune: Rune,
-        home: WeakAddress<A>,
-        idgen: IdGenerator,
-        thread_root_span: Span,
-        actor_span: Span,
-        exit_send: ExitSend<actor_error!(A)>,
-        signal_guard: Option<ActorGuard>,
-    ) -> Self {
-        Self {
-            ex,
-            actor_rune: rune,
-            home,
-            bg_jobs: FuturesUnordered::new(),
-            drain_mailbox: false,
-            idgen,
-            thread_root_span,
-            actor_span,
-            exit_send,
-            _signal_guard: signal_guard,
-            corpse: Default::default(),
-        }
-    }
-
-    pub fn close_mailbox(&mut self) {
-        if self.home.close() {
-            trace!("Closed the mailbox");
-        }
-    }
-
-    pub fn close_and_clear_mailbox(&mut self) {
-        self.close_mailbox();
-        trace!("Draining the mailbox");
-        self.drain_mailbox = true;
-    }
-
-    pub fn weak_address(&self) -> WeakAddress<A> {
-        self.home.clone()
-    }
-
-    pub fn address(&self) -> Result<Address<A>, AddressClosedError> {
-        // NOTE: This can fail if all addresses got dropped and/or a soft exit has been issued. It's
-        // guaranteed to not fail in enter and message handlers, unless soft exiting.
-        self.home.upgrade().ok_or(AddressClosedError)
-    }
-
-    pub fn corpse_mut(&mut self) -> &mut A::Corpse {
-        &mut self.corpse
-    }
-
-    fn take_corpse(&mut self) -> A::Corpse {
-        std::mem::take(&mut self.corpse)
-    }
-}
-
 pub use corpse::{Corpse, MultiReport, MultiReportCollect, NoError, OneError, OneReport};
 mod corpse {
     use std::convert::Infallible;
@@ -995,10 +1145,6 @@ mod corpse {
 }
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
-#[display("The address is closed")]
-pub struct AddressClosedError;
-
-#[derive(Debug, derive_more::Display, derive_more::Error)]
 // NOTE: this will not be std::Error when T = (), but that is maybe fine?
 pub enum JoinError<T = ()> {
     #[display("No error available, the actor must have panicked")]
@@ -1045,6 +1191,8 @@ type ExitSend<E> = async_watch::Sender<State<E>>;
     note = "implement `Receive<{T}>` on `{Self}` to make it be able to receive them"
 )]
 pub trait Receive<T>: Actor {
+    const PRIORITY: Prio = Prio::DEFAULT;
+
     // NOTE: I'm pretty sure the 'static bound on the Actor trait is implying that this also must be
     // 'static
     // RANT: these, annoyingly, can't have default values
@@ -1054,7 +1202,7 @@ pub trait Receive<T>: Actor {
         async_fn_in_trait,
         reason = "i don't really understand what this is complaining about"
     )]
-    async fn receive(&mut self, msg: T, ctl: &mut Control<Self>) -> Self::Retval;
+    async fn receive(&mut self, msg: T, ctl: &mut ReceiveControl<'_, Self>) -> Self::Retval;
 
     // NOTE: this is not async since it also needs to be called in try_send and such.
     // TODO: should this return a result<(), SendError>? It could, but why?
@@ -1091,28 +1239,22 @@ mod scope {
     const_assert_eq!(std::mem::size_of::<Remote>(), 0);
 }
 
-use adr_core::{AdrCore, AdrRcv, ErasedAdr, WeakAdrCore};
+use adr_core::{AdrCore, AdrRcv, WeakAdrCore};
 pub use adr_core::{Reply, ReplyError, SendError, TrySendError};
 mod adr_core {
     use super::{
         Actor, CanSendPackage, CanSendTicket, DummyActor, ErasedDeliverable, Id, MailboxSize,
         OneWayTicket, Package, Receive,
     };
-    use async_channel as channel;
+    use crate::priority_channel as channel;
     use pin_project::pin_project;
     use static_assertions::assert_impl_all;
     use std::any::Any;
     use std::any::type_name;
+    use std::num::NonZeroUsize;
 
     pub(super) type AdrRcv<A> = channel::Receiver<ErasedDeliverable<A>>;
 
-    // TODO: Do I need to send messages with different priorities? The least destructive way is
-    // probably to create a second channel for high priority messages. Then it could be a good idea
-    // to create a marker trait that messages implement to allow them to be sent on the high
-    // priority channel, this is to prevent that import channel to be accidentaly flooded by low
-    // priority messages. I dont see the harm in sending high prio messages on the low prio
-    // messages, except for that it was probably a mistake?
-    // TODO: create a custom priority channel
     pub(super) struct AdrCore<A: Actor> {
         sender: channel::Sender<ErasedDeliverable<A>>,
         id: Id,
@@ -1143,7 +1285,7 @@ mod adr_core {
             )
         }
 
-        pub fn bounded(id: Id, capacity: usize, aux: A::Aux) -> (Self, AdrRcv<A>) {
+        pub fn bounded(id: Id, capacity: NonZeroUsize, aux: A::Aux) -> (Self, AdrRcv<A>) {
             let (snd, rcv) = channel::bounded(capacity);
             (
                 Self {
@@ -1159,8 +1301,6 @@ mod adr_core {
             self.id
         }
 
-        // TODO: should there be moving variants of downgrade and upgrade now when there is an aux
-        // field?
         pub fn downgrade(&self) -> WeakAdrCore<A> {
             let weak = self.sender.downgrade();
             WeakAdrCore {
@@ -1174,25 +1314,25 @@ mod adr_core {
             self.sender.is_closed()
         }
 
+        pub(crate) fn is_implicitly_closed(&self) -> bool {
+            self.sender.is_implicitly_closed()
+        }
+
         pub fn is_dead(&self) -> bool {
             self.sender.receiver_count() == 0
         }
 
-        #[expect(dead_code, reason = "unused for now")]
-        pub fn close(&self) {
-            self.sender.close();
-        }
-
         pub fn mailbox_size(&self) -> MailboxSize {
-            self.sender.capacity().map_or(MailboxSize::Unbounded, |u| {
-                MailboxSize::Bounded(std::num::NonZeroUsize::new(u).expect("capacity is non-zero"))
-            })
+            self.sender
+                .capacity()
+                .map_or(MailboxSize::Unbounded, MailboxSize::Bounded)
         }
 
         pub fn num_queued(&self) -> usize {
             self.sender.len()
         }
 
+        #[expect(dead_code, reason = "maybe used again in the future?")]
         pub fn erased(&self) -> ErasedAdr
         where
             A: 'static,
@@ -1211,15 +1351,13 @@ mod adr_core {
                 to.type = type_name::<A>(),
                 to.id = self.id,
                 msg = type_name::<T>(),
+                prio = ?A::PRIORITY,
                 "Send message"
             );
             A::pre_send(&self.aux);
-            let ticket = OneWayTicket {
-                msg,
-                erased: self.erased(),
-            };
+            let ticket = OneWayTicket { msg };
             let erased = S::erase_ticket(ticket);
-            self.sender.send(erased).await?;
+            self.sender.send(A::PRIORITY, erased).await?;
             Ok(())
         }
 
@@ -1233,17 +1371,14 @@ mod adr_core {
                 to.id = self.id,
                 msg = type_name::<T>(),
                 return = type_name::<A::Retval>(),
+                prio = ?A::PRIORITY,
                 "Send and receive"
             );
             A::pre_send(&self.aux);
             let (returner, ret_rcv) = oneshot::async_channel::<A::Retval>();
-            let package = Package {
-                msg,
-                returner,
-                erased: self.erased(),
-            };
+            let package = Package { msg, returner };
             let erased = S::erase_package(package);
-            self.sender.send(erased).await?;
+            self.sender.send(A::PRIORITY, erased).await?;
             Ok(Reply { recv: ret_rcv })
         }
 
@@ -1256,15 +1391,13 @@ mod adr_core {
                 to.type = type_name::<A>(),
                 to.id = self.id,
                 msg = type_name::<T>(),
+                prio = ?A::PRIORITY,
                 "Try send message"
             );
             A::pre_send(&self.aux);
-            let ticket = OneWayTicket {
-                msg,
-                erased: self.erased(),
-            };
+            let ticket = OneWayTicket { msg };
             let erased = S::erase_ticket(ticket);
-            self.sender.try_send(erased)?;
+            self.sender.try_send(A::PRIORITY, erased)?;
             Ok(())
         }
 
@@ -1280,20 +1413,14 @@ mod adr_core {
                 "Send blocking message"
             );
             A::pre_send(&self.aux);
-            let ticket = OneWayTicket {
-                msg,
-                erased: self.erased(),
-            };
+            let ticket = OneWayTicket { msg };
             let erased = S::erase_ticket(ticket);
-            self.sender.send_blocking(erased)?;
+            self.sender.send_blocking(A::PRIORITY, erased)?;
             Ok(())
         }
     }
 
     pub(super) struct WeakAdrCore<A: Actor> {
-        // RANT: it's not possible to create an is_dead method on this since there is no getter for
-        // the receiver count, and upgrade also fails if the channel is closed, not only if there
-        // are no receivers.
         sender: channel::WeakSender<ErasedDeliverable<A>>,
         id: Id,
         aux: A::Aux,
@@ -1311,24 +1438,25 @@ mod adr_core {
     }
 
     impl<A: Actor> WeakAdrCore<A> {
-        pub fn upgrade(&self) -> Option<AdrCore<A>> {
-            self.sender.upgrade().map(|snd| AdrCore {
+        pub fn upgrade(&self) -> AdrCore<A> {
+            let snd = self.sender.upgrade();
+            AdrCore {
                 sender: snd,
                 id: self.id,
                 aux: self.aux.clone(),
-            })
+            }
         }
 
         pub fn id(&self) -> Id {
             self.id
         }
 
-        pub fn close(&self) -> bool {
-            // NOTE: this will only fail if already closed
-            if let Some(upgraded) = self.sender.upgrade() {
-                return upgraded.close();
-            }
-            false
+        pub fn is_dead(&self) -> bool {
+            self.sender.receiver_count() == 0
+        }
+
+        pub(crate) fn close(&self) -> bool {
+            self.sender.close()
         }
     }
 
@@ -1343,10 +1471,19 @@ mod adr_core {
     // think.
     // TODO: It would be cool if it was possible to match every send with a receive to make sure
     // there is zero data loss by dropping a queue with data in it.
+    // TODO: it could also be a possibility to implement a draining iterator on my new
+    // priority_queue that a sender could use to restore lost messages when the actor has died?
     pub struct SendError;
 
     impl<T> From<channel::SendError<T>> for SendError {
         fn from(_value: channel::SendError<T>) -> Self {
+            SendError
+        }
+    }
+
+    #[cfg(test)]
+    impl<T> From<async_channel::SendError<T>> for SendError {
+        fn from(_value: async_channel::SendError<T>) -> Self {
             SendError
         }
     }
@@ -1364,6 +1501,16 @@ mod adr_core {
             match value {
                 channel::TrySendError::Full(_) => TrySendError::Full,
                 channel::TrySendError::Closed(_) => TrySendError::Closed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl<T> From<async_channel::TrySendError<T>> for TrySendError {
+        fn from(value: async_channel::TrySendError<T>) -> Self {
+            match value {
+                async_channel::TrySendError::Full(_) => TrySendError::Full,
+                async_channel::TrySendError::Closed(_) => TrySendError::Closed,
             }
         }
     }
@@ -1437,7 +1584,7 @@ impl<A: Actor, S: Scope> Clone for GenericWeakAddress<A, S> {
 
 impl<A: Actor, S: Scope> GenericAddress<A, S> {
     // SAFETY: this is unsafe because it's not safe to create a local address from a remote one,
-    // which would enable !Send data change threads.
+    // which would enable !Send data to change threads.
     unsafe fn new(core: AdrCore<A>, status: ExitRecv<actor_error!(A)>) -> Self {
         Self {
             core,
@@ -1468,6 +1615,10 @@ impl<A: Actor, S: Scope> GenericAddress<A, S> {
     /// Can't send any more messages, but the actor might still be alive
     pub fn is_closed(&self) -> bool {
         self.core.is_closed()
+    }
+
+    pub(crate) fn is_implicitly_closed(&self) -> bool {
+        self.core.is_implicitly_closed()
     }
 
     /// The actor is dead
@@ -1501,72 +1652,27 @@ impl<A: Actor, S: Scope> GenericAddress<A, S> {
         weak.join_report().await
     }
 
-    pub fn try_join(&mut self) -> Result<(), TryJoinError<actor_error!(A)>>
+    pub fn try_join(&self) -> Result<(), TryJoinError<actor_error!(A)>>
     where
         actor_error!(A): Clone,
     {
-        self.try_join_with_strategy(|opt| opt.as_mut().cloned())
+        self.downgrade().try_join()
     }
 
-    pub fn try_join_steal(&mut self) -> Result<(), TryJoinError<actor_error!(A)>> {
-        self.try_join_with_strategy(Option::take)
+    pub fn try_join_steal(&self) -> Result<(), TryJoinError<actor_error!(A)>> {
+        self.downgrade().try_join_steal()
     }
 
-    pub fn try_join_report(&mut self) -> Result<(), Report<TryJoinError, Mutable>>
+    pub fn try_join_report(&self) -> Result<(), Report<TryJoinError, Mutable>>
     where
         actor_error!(A): IntoReportCollection<SendSync> + Clone,
     {
-        self.try_join().map_err(|je| {
-            match je {
-                TryJoinError::Panicked => {
-                    // RANT: it wasn't possible to use the macro here for some reason! It refused to
-                    // understand that it should try to use T.
-                    Report::new_custom::<rootcause::handlers::Display>(TryJoinError::<()>::Panicked)
-                }
-                TryJoinError::Stolen => {
-                    Report::new_custom::<rootcause::handlers::Display>(TryJoinError::<()>::Stolen)
-                }
-                TryJoinError::StillAlive => Report::new_custom::<rootcause::handlers::Display>(
-                    TryJoinError::<()>::StillAlive,
-                ),
-                TryJoinError::Exited { source } => {
-                    let col: ReportCollection<_, _> = source.into_report_collection();
-                    col.context(TryJoinError::Exited { source: () })
-                }
-            }
-            .attach(format!("while try-joining on actor {}", self.core.id()))
-            .attach_span()
-        })
+        self.downgrade().try_join_report()
     }
 
-    #[expect(clippy::type_complexity, reason = "you can be complex!")]
-    fn try_join_with_strategy(
-        &mut self,
-        strategy: fn(&mut Option<actor_error!(A)>) -> Option<actor_error!(A)>,
-    ) -> Result<(), TryJoinError<actor_error!(A)>> {
-        let dead = self.core.is_dead();
-        match &*self.status.borrow() {
-            // NOTE: this panic detection is not perfect, since the actor could panic in other
-            // states than these. But this is the best that can be done by only looking at the
-            // watch. I don't feel like it is worth it to include a Heart/rune or something to
-            // detect whether any drop or watch::send panicked.
-            State::Initializing | State::Running if dead => Err(TryJoinError::Panicked),
-            State::Initializing | State::Running => Err(TryJoinError::StillAlive),
-            State::Failed(e) => {
-                let mut guard = e.lock().unwrap();
-                let err = strategy(&mut guard);
-
-                if let Some(err) = err {
-                    Err(TryJoinError::Exited { source: err })
-                } else {
-                    Err(TryJoinError::Stolen)
-                }
-            }
-            State::Exited => Ok(()),
-        }
-    }
-
-    pub async fn up_and_running(&mut self) -> bool {
+    /// Wait for the actor to initialize. Returns true if it is up and running, false if it exited
+    /// for any reason.
+    pub async fn initialized(&mut self) -> bool {
         loop {
             match *self.status.borrow() {
                 State::Initializing => (),
@@ -1597,25 +1703,21 @@ impl<A: Actor, S: Scope> GenericWeakAddress<A, S> {
         self.core.id()
     }
 
-    pub fn upgrade(&self) -> Option<GenericAddress<A, S>> {
-        self.core.upgrade().map(|sender| {
-            let b = self.status.clone();
-            // SAFETY: this gets the same scope as the original
-            unsafe { GenericAddress::new(sender, b) }
-        })
+    pub fn upgrade(&self) -> GenericAddress<A, S> {
+        let sender = self.core.upgrade();
+        let b = self.status.clone();
+        // SAFETY: this gets the same scope as the original
+        unsafe { GenericAddress::new(sender, b) }
     }
 
-    pub fn close(&self) -> bool {
+    pub(crate) fn close(&self) -> bool {
         self.core.close()
     }
 
-    // TODO: It is possible to create an is_dead here, by doing a now_or_never on status.changed()
-    // twice, once to make it clear its own read status, and a second time to make it check whether
-    // it is closed or not. But this feels so hacky, so i don't want to add this unless i need to.
-    // The best solution would be for a weak async channel to expose how many strong receivers it
-    // has... I guess i could add a third thing that get closed on drop, but that feels
-    // ridiculous... This would also allow functions like try_join to be implemented on weak
-    // addresses.
+    /// The actor is dead
+    pub fn is_dead(&self) -> bool {
+        self.core.is_dead()
+    }
 
     /// Wait for the actor to die.
     pub async fn join(&mut self) -> Result<(), JoinError<actor_error!(A)>>
@@ -1692,7 +1794,73 @@ impl<A: Actor, S: Scope> GenericWeakAddress<A, S> {
         }
     }
 
-    pub fn take_error(&self) -> Option<actor_error!(A)> {
+    pub fn try_join(&self) -> Result<(), TryJoinError<actor_error!(A)>>
+    where
+        actor_error!(A): Clone,
+    {
+        self.try_join_with_strategy(|opt| opt.as_mut().cloned())
+    }
+
+    pub fn try_join_steal(&self) -> Result<(), TryJoinError<actor_error!(A)>> {
+        self.try_join_with_strategy(Option::take)
+    }
+
+    pub fn try_join_report(&self) -> Result<(), Report<TryJoinError, Mutable>>
+    where
+        actor_error!(A): IntoReportCollection<SendSync> + Clone,
+    {
+        self.try_join().map_err(|je| {
+            match je {
+                TryJoinError::Panicked => {
+                    // RANT: it wasn't possible to use the macro here for some reason! It refused to
+                    // understand that it should try to use T.
+                    Report::new_custom::<rootcause::handlers::Display>(TryJoinError::<()>::Panicked)
+                }
+                TryJoinError::Stolen => {
+                    Report::new_custom::<rootcause::handlers::Display>(TryJoinError::<()>::Stolen)
+                }
+                TryJoinError::StillAlive => Report::new_custom::<rootcause::handlers::Display>(
+                    TryJoinError::<()>::StillAlive,
+                ),
+                TryJoinError::Exited { source } => {
+                    let col: ReportCollection<_, _> = source.into_report_collection();
+                    col.context(TryJoinError::Exited { source: () })
+                }
+            }
+            .attach(format!("while try-joining on actor {}", self.core.id()))
+            .attach_span()
+        })
+    }
+
+    #[expect(clippy::type_complexity, reason = "you can be complex!")]
+    fn try_join_with_strategy(
+        &self,
+        strategy: fn(&mut Option<actor_error!(A)>) -> Option<actor_error!(A)>,
+    ) -> Result<(), TryJoinError<actor_error!(A)>> {
+        // XXX: if dead is true, then status has its final value, so if it is still reporting
+        // running, then a panic occurred.
+        let dead = self.core.is_dead();
+        match &*self.status.borrow() {
+            // NOTE: this panic detection is not perfect, since the actor could panic in other
+            // states than these. But this is the best that can be done by only looking at the
+            // watch. I don't feel like it is worth it to include a Heart/rune or something to
+            // detect whether any drop or watch::send panicked.
+            State::Initializing | State::Running if dead => Err(TryJoinError::Panicked),
+            State::Initializing | State::Running => Err(TryJoinError::StillAlive),
+            State::Failed(e) => {
+                let mut guard = e.lock().unwrap();
+                let err = strategy(&mut guard);
+
+                if let Some(err) = err {
+                    Err(TryJoinError::Exited { source: err })
+                } else {
+                    Err(TryJoinError::Stolen)
+                }
+            }
+            State::Exited => Ok(()),
+        }
+    }
+    pub(crate) fn take_error(&self) -> Option<actor_error!(A)> {
         match &*self.status.borrow() {
             State::Initializing | State::Running | State::Exited => None,
             State::Failed(e) => e.lock().unwrap().take(),
@@ -1801,7 +1969,7 @@ trait Deliverable<A: Actor> {
     fn deliver<'a>(
         self: Box<Self>,
         actor: &'a mut A,
-        ctl: &'a mut Control<A>,
+        ctl: &'a mut BaseControl<A>,
     ) -> LocalBoxFuture<'a, ()>;
 }
 
@@ -1873,7 +2041,7 @@ where
     fn deliver<'a>(
         self: Box<Self>,
         actor: &'a mut A,
-        ctl: &'a mut Control<A>,
+        ctl: &'a mut BaseControl<A>,
     ) -> LocalBoxFuture<'a, ()> {
         let inner_box = self.into_boxed_inner();
         inner_box.deliver(actor, ctl)
@@ -1883,7 +2051,6 @@ where
 struct Package<T, R> {
     msg: T,
     returner: oneshot::Sender<R>,
-    erased: ErasedAdr,
 }
 
 impl<A, T> Deliverable<A> for Package<T, A::Retval>
@@ -1894,30 +2061,15 @@ where
     fn deliver<'a>(
         self: Box<Self>,
         actor: &'a mut A,
-        ctl: &'a mut Control<A>,
+        ctl: &'a mut BaseControl<A>,
     ) -> LocalBoxFuture<'a, ()> {
         async move {
-            // NOTE: To prevent the problam where the channel would get closed before all messages
-            // in it had been processed, which is bad since a message handler should be able to get
-            // an address unless the actor is exiting. I could only think of two different ways to
-            // keep the channel open if it had messages in its queue when all addresses were
-            // dropped: wrapping the channel's control block in a mutex or by adding the number of
-            // messages in the queue to the strong sender count. I guess i also could rewrite/mod
-            // the concurrent queue that async-channels relies on, but that felt too far. The mutex
-            // solution is not good since it ruins the lock-free nature of the channel, so the
-            // modifying the sender count was the way to go. I could think of more solutions to this
-            // problem, but they all had some race condition where a weak sender could get upgraded
-            // even though it shouldn't have, although rare it wasn't good enough for me. I didn't
-            // feel like forking the async-channel crate, but i realized that i could achieve the
-            // same effect by cloning the address and sending it alongside the message. It's not as
-            // efficient, but it achieves the same thing, which is good enough for me.
-            let _keep_alive = self.erased;
             trace!(
                 msg = type_name::<T>(),
                 return = type_name::<A::Retval>(),
                 "Received message"
             );
-            let ret = actor.receive(self.msg, ctl).await;
+            let ret = actor.receive(self.msg, &mut ReceiveControl::new(ctl)).await;
             let _: Result<_, _> = self.returner.send(ret);
         }
         .instrument(debug_span!("snd_rcv"))
@@ -1927,7 +2079,6 @@ where
 
 struct OneWayTicket<T> {
     msg: T,
-    erased: ErasedAdr,
 }
 
 impl<T, A> Deliverable<A> for OneWayTicket<T>
@@ -1938,12 +2089,11 @@ where
     fn deliver<'a>(
         self: Box<Self>,
         actor: &'a mut A,
-        ctl: &'a mut Control<A>,
+        ctl: &'a mut BaseControl<A>,
     ) -> LocalBoxFuture<'a, ()> {
         async move {
-            let _keep_alive = self.erased;
             trace!(msg = type_name::<T>(), "Received message");
-            let _ret = actor.receive(self.msg, ctl).await;
+            let _ret = actor.receive(self.msg, &mut ReceiveControl::new(ctl)).await;
         }
         .instrument(debug_span!("oneway"))
         .boxed_local()
@@ -1954,7 +2104,7 @@ impl<A: Actor> Deliverable<A> for () {
     fn deliver<'a>(
         self: Box<Self>,
         _actor: &'a mut A,
-        _ctl: &'a mut Control<A>,
+        _ctl: &'a mut BaseControl<A>,
     ) -> LocalBoxFuture<'a, ()> {
         // NOTE: I don't like that this is allocating something that doesn't do anything
         async {}.boxed_local()
@@ -1966,6 +2116,19 @@ pub mod bg_job {
     use super::*;
     use crate::deferred_span::DeferredSpanMethods;
     use blocking::Unblock;
+
+    #[expect(
+        private_bounds,
+        reason = "the private trait and all types it is using should be private"
+    )]
+    pub trait JobStarter<A: Actor>: JobStarterPriv<A> {}
+
+    pub(super) trait JobStarterPriv<A: Actor> {
+        fn add_bg_job(&mut self, job: BoxedJob<A>);
+        fn actor_span(&self) -> Span;
+    }
+
+    impl<T, A: Actor> JobStarter<A> for T where T: JobStarterPriv<A> {}
 
     pub(super) type BoxedJob<A> = LocalBoxFuture<'static, ErasedLocalDeliverable<A>>;
 
@@ -2017,7 +2180,7 @@ pub mod bg_job {
             // when actually calling start on this job. I don't understand how this actually helps
             // the compiler, but it removes the error message about the closure not being general
             // enough.
-            S: AsyncFnOnce(&mut A, &mut Control<A>, O),
+            S: AsyncFnOnce(&mut A, &mut JobControl<'_, A>, O),
         {
             Job {
                 future: self.future,
@@ -2041,33 +2204,10 @@ pub mod bg_job {
     }
 
     impl<'a, F, S> Job<'a, F, NonSkip<S>> {
-        // NOTE: these are split into both dyn and concrete methods to keep the Controllable trait
-        // completely private.
-        pub fn start<A, O>(self, ctl: &mut Control<A>)
-        where
-            // RANT: it's annoying that all these trait bounds have to be copy pasted everywhere :(
-            F: Future<Output = O> + 'static,
-            S: AsyncFnOnce(&mut A, &mut Control<A>, O) + 'static,
-            A: Actor,
-            O: 'static,
-        {
-            self.start_dyn(ctl)
-        }
-
-        pub fn pre_start<A, O>(self, ctl: &mut PreControl<A>)
+        pub fn start<A, O>(self, ctl: &mut dyn JobStarter<A>)
         where
             F: Future<Output = O> + 'static,
-            S: AsyncFnOnce(&mut A, &mut Control<A>, O) + 'static,
-            A: Actor,
-            O: 'static,
-        {
-            self.start_dyn(ctl)
-        }
-
-        pub(super) fn start_dyn<A, O>(self, ctl: &mut dyn Controllable<A>)
-        where
-            F: Future<Output = O> + 'static,
-            S: AsyncFnOnce(&mut A, &mut Control<A>, O) + 'static,
+            S: AsyncFnOnce(&mut A, &mut JobControl<'_, A>, O) + 'static,
             A: Actor,
             O: 'static,
         {
@@ -2099,23 +2239,7 @@ pub mod bg_job {
     }
 
     impl<'a, F> Job<'a, F, Skip> {
-        pub fn start<A>(self, ctl: &mut Control<A>)
-        where
-            F: Future<Output = ()> + 'static,
-            A: Actor,
-        {
-            self.start_dyn(ctl)
-        }
-
-        pub fn pre_start<A>(self, ctl: &mut PreControl<'_, A>)
-        where
-            F: Future<Output = ()> + 'static,
-            A: Actor,
-        {
-            self.start_dyn(ctl)
-        }
-
-        pub(super) fn start_dyn<A>(self, ctl: &mut dyn Controllable<A>)
+        pub fn start<A>(self, ctl: &mut dyn JobStarter<A>)
         where
             F: Future<Output = ()> + 'static,
             A: Actor,
@@ -2149,18 +2273,18 @@ pub mod bg_job {
     impl<O, F, A> Deliverable<A> for SyncPointDeliv<O, F>
     where
         A: Actor,
-        F: AsyncFnOnce(&mut A, &mut Control<A>, O) + 'static,
+        F: AsyncFnOnce(&mut A, &mut JobControl<'_, A>, O) + 'static,
         O: 'static,
     {
         fn deliver<'a>(
             self: Box<Self>,
             actor: &'a mut A,
-            ctl: &'a mut Control<A>,
+            ctl: &'a mut BaseControl<A>,
         ) -> LocalBoxFuture<'a, ()> {
             let Self { span, output, sync } = *self;
             async {
                 tracing::trace!("Job sync point started");
-                sync(actor, ctl, output).await;
+                sync(actor, &mut JobControl::new(ctl), output).await;
                 tracing::trace!("Job sync point done");
             }
             .instrument(span)
@@ -2184,7 +2308,7 @@ pub mod bg_job {
                 type Corpse = NoError;
                 type Aux = ();
 
-                async fn enter(&mut self, ctl: &mut Control<Self>) {
+                async fn enter(&mut self, ctl: &mut EnterControl<'_, Self>) {
                     Job::new(async {
                         assert_span("double");
                         assert_parent_span("alice");
@@ -2280,9 +2404,6 @@ mod secret_adr {
         Actor, AdrCore, CanSendTicket, GenericAddress, Receive, Scope, SendError, TrySendError,
         UnsafeSendWrapper,
     };
-    #[cfg(test)]
-    use async_channel as channel;
-    use derive_more::Debug;
     use futures_core::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
@@ -2290,7 +2411,7 @@ mod secret_adr {
 
     // TODO: create a weak secret address?
     // TODO: will the T type_name get included somewhere in the debug output?
-    #[derive(Debug)]
+    #[derive(derive_more::Debug)]
     pub struct SecretAddress<T> {
         #[debug("Box<dyn>")]
         secret: Box<dyn SecretSend<T> + Send>,
@@ -2323,11 +2444,11 @@ mod secret_adr {
         }
 
         #[cfg(test)]
-        pub(crate) fn new_channel() -> (Self, channel::Receiver<T>)
+        pub(crate) fn new_channel() -> (Self, async_channel::Receiver<T>)
         where
             T: Send + 'static,
         {
-            let (snd, rcv) = channel::unbounded();
+            let (snd, rcv) = async_channel::unbounded();
             let adr = Self {
                 secret: Box::new((PhantomData::<super::Remote>, snd)),
                 _scope: PhantomData,
@@ -2376,7 +2497,7 @@ mod secret_adr {
     }
 
     #[cfg(test)]
-    impl<T> SecretSend<T> for (PhantomData<super::Remote>, channel::Sender<T>)
+    impl<T> SecretSend<T> for (PhantomData<super::Remote>, async_channel::Sender<T>)
     where
         T: Send + 'static,
     {
@@ -2542,7 +2663,7 @@ mod secret_adr {
                 type Corpse = OneError<Counter>;
                 type Aux = ();
 
-                async fn leave(self, ctl: &mut Control<Self>) {
+                async fn leave(self, ctl: &mut LeaveControl<'_, Self>) {
                     ctl.corpse_mut().replace(Counter {
                         count: self.counter,
                     });
@@ -2552,7 +2673,11 @@ mod secret_adr {
             impl Receive<bool> for Bob {
                 type Retval = ();
 
-                async fn receive(&mut self, _msg: bool, _ctl: &mut Control<Self>) -> Self::Retval {
+                async fn receive(
+                    &mut self,
+                    _msg: bool,
+                    _ctl: &mut ReceiveControl<'_, Self>,
+                ) -> Self::Retval {
                     self.counter += 5;
                 }
             }
@@ -2560,7 +2685,11 @@ mod secret_adr {
             impl Receive<i32> for Bob {
                 type Retval = ();
 
-                async fn receive(&mut self, _msg: i32, _ctl: &mut Control<Self>) -> Self::Retval {
+                async fn receive(
+                    &mut self,
+                    _msg: i32,
+                    _ctl: &mut ReceiveControl<'_, Self>,
+                ) -> Self::Retval {
                     self.counter += 7;
                 }
             }
@@ -2607,32 +2736,30 @@ mod secret_adr {
 // more easily tweak mail box sizes.
 async fn actor_main<P: Hatchable>(
     rcv: channel::Receiver<ErasedDeliverable<P::Actor>>,
-    ctl: Control<P::Actor>,
+    ctl: BaseControl<P::Actor>,
     egg: P,
-    home_adr: Address<P::Actor>,
     yield_policy: YieldPolicy,
     aux: <P::Actor as Actor>::Aux,
 ) {
     // XXX: make sure these are dropped in this specific reverse order. This way, if a thread
     // observes that the watch in the control has dropped, then it's guaranteed that it sees the
-    // receiver also has dropped, for example. Also, the control needs to be dropped last to make
-    // sure the rune that marks this actor as alive to the stage is dropped as late as possible. The
-    // actor/egg should be dropped first of these so the actor drop itself is visible to other
-    // thread when they see that it is dead. I'm also assuming that any drops that writes to atomic
-    // variables are using Release ordering, or better, to make sure other threads can see the
-    // previous drops when observing a later drop.
+    // receiver also has dropped, for example. (It seems like async_watch drop/recv and
+    // async_channel drop/recv_count are synchronizing correctly between threads). Also, the control
+    // needs to be dropped last to make sure the rune that marks this actor as alive to the stage is
+    // dropped as late as possible. The actor/egg should be dropped first of these so the actor drop
+    // itself is visible to other thread when they see that it is dead.
     let mut ctl = ctl;
-    let mut rcv = pin!(rcv);
+    let rcv = rcv;
     let egg = egg;
 
     tracing::trace!("Actor initializing");
 
-    let Some(mut actor) = try_hatch(&mut ctl, egg, aux, &home_adr).await else {
+    let Some(mut actor) = try_hatch(&mut ctl, egg, aux).await else {
         return;
     };
 
-    enter(&mut ctl, &mut actor, home_adr).await;
-    main_loop(&mut ctl, rcv.as_mut(), &mut actor, yield_policy).await;
+    enter(&mut ctl, &mut actor).await;
+    main_loop(&mut ctl, &rcv, &mut actor, yield_policy).await;
     leave(&mut ctl, actor).await;
 
     // XXX: make sure these haven't accidentaly moved. The actor has moved above and will thus get
@@ -2646,14 +2773,11 @@ async fn actor_main<P: Hatchable>(
 
 #[instrument(skip_all, name = "hatch")]
 async fn try_hatch<P: Hatchable>(
-    ctl: &mut Control<P::Actor>,
+    ctl: &mut BaseControl<P::Actor>,
     egg: P,
     aux: <P::Actor as Actor>::Aux,
-    // NOTE: to make sure the address is alive during hatch
-    // TODO: is this needed with my custom priority queue?
-    _home_adr: &Address<P::Actor>,
 ) -> Option<P::Actor> {
-    let mut pre = PreControl::new(ctl, aux);
+    let mut pre = HatchControl::new(ctl, aux);
     trace!("Before");
     let hatch_res = egg.hatch(&mut pre).await;
     trace!(is_err = hatch_res.is_err(), "After");
@@ -2669,8 +2793,7 @@ async fn try_hatch<P: Hatchable>(
             tracing::trace!("Transitioning to Failed state");
             drop(pre);
             if ctl
-                .exit_send
-                .send(State::Failed(Mutex::new(Some(err.into()))))
+                .send_state(State::Failed(Mutex::new(Some(err.into()))))
                 .is_err()
             {
                 // NOTE: i find it okay here to log an error, since some potentially valuable
@@ -2686,27 +2809,20 @@ async fn try_hatch<P: Hatchable>(
 }
 
 #[instrument(skip_all, name = "enter")]
-async fn enter<A: Actor>(
-    ctl: &mut Control<A>,
-    actor: &mut A,
-    // NOTE: to make sure the address is alive during enter
-    _home_adr: Address<A>,
-) {
-    // TODO: what even is the point of enter anymore? What can and should be done here that can't be
-    // done on an egg?
+async fn enter<A: Actor>(ctl: &mut BaseControl<A>, actor: &mut A) {
     trace!("Before");
-    actor.enter(ctl).await;
+    actor.enter(&mut EnterControl::new(ctl)).await;
     trace!("After");
 
     // TODO: should this be sent before or after enter?
     tracing::trace!("Transitioning to running state");
-    let _: Result<_, _> = ctl.exit_send.send(State::Running);
+    let _: Result<_, _> = ctl.send_state(State::Running);
 }
 
 #[instrument(skip_all, name = "leave")]
-async fn leave<A: Actor>(ctl: &mut Control<A>, actor: A) {
+async fn leave<A: Actor>(ctl: &mut BaseControl<A>, actor: A) {
     trace!("Before");
-    actor.leave(ctl).await;
+    actor.leave(&mut LeaveControl::new(ctl)).await;
     let exit_reason = ctl.take_corpse().into_error();
     // NOTE: this is logged before all runes and stuff have dropped, but whatever
     trace!(is_err = exit_reason.is_some(), "After");
@@ -2715,8 +2831,7 @@ async fn leave<A: Actor>(ctl: &mut Control<A>, actor: A) {
         Some(err) => {
             tracing::trace!("Transitioning to failed state");
             if ctl
-                .exit_send
-                .send(State::Failed(Mutex::new(Some(err))))
+                .send_state(State::Failed(Mutex::new(Some(err))))
                 .is_err()
             {
                 // NOTE: i find it okay here to log an error, since some potentially valuable
@@ -2729,14 +2844,14 @@ async fn leave<A: Actor>(ctl: &mut Control<A>, actor: A) {
         }
         None => {
             tracing::trace!("Transitioning to exited state");
-            let _: Result<_, _> = ctl.exit_send.send(State::Exited);
+            let _: Result<_, _> = ctl.send_state(State::Exited);
         }
     }
 }
 
 async fn main_loop<A: Actor>(
-    ctl: &mut Control<A>,
-    mut rcv: std::pin::Pin<&mut channel::Receiver<ErasedDeliverable<A>>>,
+    ctl: &mut BaseControl<A>,
+    rcv: &channel::Receiver<ErasedDeliverable<A>>,
     actor: &mut A,
     yield_policy: YieldPolicy,
 ) {
@@ -2745,28 +2860,36 @@ async fn main_loop<A: Actor>(
         BgJob(ErasedLocalDeliverable<A>),
         Eof,
     }
-    let mut mailbox = rcv
-        .as_mut()
+    debug_assert!(
+        !rcv.is_implicitly_closed(),
+        "it shouldn't have dropped itself before this point"
+    );
+    let mailbox = rcv
+        .stream()
         .map(Event::Msg)
         .chain(stream::once(std::future::ready(Event::Eof)));
+    let mut mailbox = pin!(mailbox);
     let mut poll_next = stream::PollNext::default();
 
     yield_guard(yield_policy, async |guard| {
         loop {
-            let mut events = stream::select_with_strategy(
-                &mut mailbox,
-                (&mut ctl.bg_jobs).map(Event::BgJob),
-                |()| poll_next.toggle(),
-            );
+            let mut events =
+                stream::select_with_strategy(&mut mailbox, ctl.bg_jobs().map(Event::BgJob), |()| {
+                    poll_next.toggle()
+                });
             match events.next().await {
                 None => {
                     trace!("No more events");
                     break;
                 }
                 Some(Event::Eof) => {
-                    actor.mailbox_eof(ctl).instrument(debug_span!("eof")).await;
+                    debug_assert!(rcv.is_closed(), "that's why we are here");
+                    actor
+                        .mailbox_eof(&mut EofControl::new(ctl))
+                        .instrument(debug_span!("eof"))
+                        .await;
                 }
-                Some(Event::Msg(_)) if ctl.drain_mailbox => {
+                Some(Event::Msg(_)) if ctl.is_draining_mailbox() => {
                     // TODO: print the type of the message in trace level
                     trace!("Dropping a message");
                 }
@@ -2786,6 +2909,8 @@ async fn main_loop<A: Actor>(
         }
     })
     .await;
+
+    debug_assert!(rcv.is_closed(), "can only exit if it has closed");
 }
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
@@ -2891,7 +3016,7 @@ impl Stage {
 
     pub fn play_adhoc<F>(self, func: F) -> Result<(), Report>
     where
-        F: AsyncFnOnce(&mut PreControl<AdHoc>) -> Result<(), actor_error!(AdHoc)> + 'static,
+        F: AsyncFnOnce(&mut HatchControl<AdHoc>) -> Result<(), actor_error!(AdHoc)> + 'static,
     {
         let mut failures = ReportCollection::<Dynamic>::new();
 
@@ -3036,7 +3161,11 @@ mod tests {
             impl Receive<i32> for Alice {
                 type Retval = i32;
 
-                async fn receive(&mut self, msg: i32, _ctl: &mut Control<Self>) -> Self::Retval {
+                async fn receive(
+                    &mut self,
+                    msg: i32,
+                    _ctl: &mut ReceiveControl<'_, Self>,
+                ) -> Self::Retval {
                     msg * msg
                 }
             }
@@ -3049,7 +3178,7 @@ mod tests {
                 type Corpse = NoError;
                 type Aux = ();
 
-                async fn enter(&mut self, _ctl: &mut Control<Self>) {
+                async fn enter(&mut self, _ctl: &mut EnterControl<'_, Self>) {
                     info!("sending to alice");
                     let reply = self.alice.send_receive(5).await.unwrap();
                     let reply = reply.await.unwrap();
@@ -3088,7 +3217,11 @@ mod tests {
             impl Receive<i32> for LocalAlice {
                 type Retval = NotSend;
 
-                async fn receive(&mut self, _msg: i32, _ctl: &mut Control<Self>) -> Self::Retval {
+                async fn receive(
+                    &mut self,
+                    _msg: i32,
+                    _ctl: &mut ReceiveControl<'_, Self>,
+                ) -> Self::Retval {
                     NotSend::default()
                 }
             }

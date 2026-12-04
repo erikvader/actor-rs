@@ -22,6 +22,8 @@ pub fn thread_info_span() -> EnteredSpan {
 
     // TODO: it would be cool if the internal thread id could be appended to the name to make it
     // 100% unique. The name is nice since it is more describing than just a number.
+    // NOTE: these spans can be disabled in the subscriber if they are deemed to verbose, simply add
+    // a Targets::new().with_target("target::to::this::module", LevelFilter::OFF);
     let entered = tracing::info_span!("thread", name).entered();
 
     // RANT: the rust thread id can't be printed in a compact way as just a number, it has to

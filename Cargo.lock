@@ -15,6 +15,7 @@ dependencies = [
  "blocking",
  "ctor",
  "derive_more",
+ "event-listener 5.4.2",
  "futures-core",
  "futures-test",
  "futures-util",

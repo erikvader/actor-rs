@@ -1,3 +1,5 @@
+// TODO: re-evaluatate this module Should i still keep it?
+#![allow(dead_code, reason = "this whole module is unused i think")]
 use std::{
     cell::Cell,
     num::NonZeroU32,
@@ -339,7 +341,7 @@ mod tests {
                 guard.yield_point().await;
             });
             let mut fut = pin!(fut);
-            assert_future_ready!(fut, ());
+            assert_future_ready!(fut, == ());
         }
 
         #[test]
@@ -353,7 +355,7 @@ mod tests {
             assert_future_pending!(fut);
             assert_future_pending!(fut);
             assert_future_pending!(fut);
-            assert_future_ready!(fut, ());
+            assert_future_ready!(fut, == ());
         }
 
         #[test]
@@ -373,7 +375,7 @@ mod tests {
             assert_eq!(i.get(), 1);
             assert_future_pending!(fut);
             assert_eq!(i.get(), 3);
-            assert_future_ready!(fut, ());
+            assert_future_ready!(fut, == ());
             assert_eq!(i.get(), 3);
         }
 
@@ -405,7 +407,7 @@ mod tests {
             assert_future_pending!(fut);
             assert_eq!(i.get(), 3);
 
-            assert_future_ready!(fut, ());
+            assert_future_ready!(fut, == ());
             assert_eq!(i.get(), -1);
         }
 
@@ -435,7 +437,7 @@ mod tests {
             assert_future_pending!(fut);
             assert_eq!(i.get(), 4);
 
-            assert_future_ready!(fut, ());
+            assert_future_ready!(fut, == ());
         }
     }
 

@@ -2,7 +2,7 @@ use async_channel as channel;
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
 #[display("{count} runes panicked when they were dropped")]
-pub struct PanicError {
+pub(crate) struct PanicError {
     count: u32,
 }
 

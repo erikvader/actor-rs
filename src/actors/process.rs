@@ -9,14 +9,15 @@ use std::{
 use async_process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use derive_more::{Display, Error};
 use futures_util::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, StreamExt, io::BufReader};
-use rootcause::{handlers, prelude::ResultExt};
+use rootcause::prelude::ResultExt;
 use rootcause_tracing::SpanExt;
 
 use crate::{
     actor::{
-        Actor, Control, Hatchable, OneReport, PreControl, Receive, SecretAddress, bg_job::Job,
+        Actor, EofControl, HatchControl, Hatchable, JobControl, OneReport, Receive, ReceiveControl,
+        SecretAddress, bg_job::Job,
     },
-    actor_collect, actor_error, deferred_info_span,
+    actor_collect, deferred_info_span,
 };
 
 type Pid = u32;
@@ -85,7 +86,7 @@ pub enum OutputConfig {
 }
 
 impl OutputConfig {
-    fn start_job<A: Actor, S: ChildStream>(self, ctl: &mut PreControl<'_, A>, stream: Option<S>) {
+    fn start_job<A: Actor, S: ChildStream>(self, ctl: &mut HatchControl<'_, A>, stream: Option<S>) {
         async fn log_the_lines(stream: impl ChildStream) {
             let read = BufReader::new(stream).lines();
             read.for_each(async |line| match line {
@@ -131,7 +132,7 @@ impl OutputConfig {
             OutputConfig::LogLineUtf8 => {
                 Job::new(log_the_lines(stream.expect("should be present")))
                     .instrument(deferred_info_span!("log", std = ?kind))
-                    .pre_start(ctl);
+                    .start(ctl);
             }
             OutputConfig::SendLineUtf8(adr) => {
                 Job::new(send_the_lines(
@@ -140,7 +141,7 @@ impl OutputConfig {
                     kind,
                 ))
                 .instrument(deferred_info_span!("send", std = ?kind))
-                .pre_start(ctl);
+                .start(ctl);
             }
         }
     }
@@ -302,7 +303,7 @@ where
 
     async fn hatch(
         self,
-        ctl: &mut PreControl<'_, Self::Actor>,
+        ctl: &mut HatchControl<'_, Self::Actor>,
     ) -> Result<Self::Actor, actor_collect!(Self::Actor)> {
         let cmdline = CmdLine::new(&self.cmd);
 
@@ -353,7 +354,7 @@ where
         })
         .then(
             async move |me,
-                        ctl: &mut Control<Process<_>>,
+                        ctl: &mut JobControl<'_, Process<_>>,
                         status: Result<ExitStatus, std::io::Error>| {
                 me.kill_guard.defuse();
                 match status {
@@ -387,7 +388,7 @@ where
             },
         )
         .instrument(deferred_info_span!("waiter"))
-        .pre_start(ctl);
+        .start(ctl);
 
         Ok(Process { input, kill_guard })
     }
@@ -410,7 +411,7 @@ where
     type Corpse = OneReport<ProcessError>;
     type Aux = Arc<OnceLock<Pid>>;
 
-    async fn mailbox_eof(&mut self, _ctl: &mut Control<Self>) {
+    async fn mailbox_eof(&mut self, _ctl: &mut EofControl<'_, Self>) {
         self.input.destroy();
     }
 }
@@ -426,7 +427,11 @@ pub struct OutputLine {
 impl Receive<InputLine> for Process<Piped> {
     type Retval = ();
 
-    async fn receive(&mut self, msg: InputLine, _ctl: &mut Control<Self>) -> Self::Retval {
+    async fn receive(
+        &mut self,
+        msg: InputLine,
+        _ctl: &mut ReceiveControl<'_, Self>,
+    ) -> Self::Retval {
         // NOTE: this write can hang, which isn't good, but the termination message will send a
         // sigterm to the process, which will kill it and unblock the actor loop.
         let InputLine(msg) = msg;
@@ -451,14 +456,15 @@ impl Receive<InputLine> for Process<Piped> {
 
 impl<I: InputType> Receive<crate::signals::Interrupt> for Process<I> {
     type Retval = ();
+    const PRIORITY: crate::Prio = crate::Prio::MAX;
 
     #[tracing::instrument(skip_all)]
     async fn receive(
         &mut self,
         _msg: crate::signals::Interrupt,
-        _ctl: &mut Control<Self>,
+        _ctl: &mut ReceiveControl<'_, Self>,
     ) -> Self::Retval {
-        // TODO: don't escale kill signals automatically, instead, make different messages and let
+        // TODO: don't escalate kill signals automatically, instead, make different messages and let
         // the user decide. Maybe a combined messages can escalates after some timeout. Or maybe
         // configure this in the egg and only have this interrupt message. This is mostly do deal
         // with non-cooperative processes.

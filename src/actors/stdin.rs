@@ -6,7 +6,8 @@ use rootcause_tracing::SpanExt;
 
 use crate::{
     actor::{
-        Actor, Control, Hatchable, OneReport, PreControl, Receive, SecretAddress, bg_job::Job,
+        Actor, HatchControl, Hatchable, OneReport, Receive, ReceiveControl, SecretAddress,
+        bg_job::Job,
     },
     actor_error, deferred_info_span,
     kill_switch::{Bomb, Tick},
@@ -53,7 +54,7 @@ impl Hatchable for StdinEgg {
 
     async fn hatch(
         self,
-        ctl: &mut PreControl<'_, Self::Actor>,
+        ctl: &mut HatchControl<'_, Self::Actor>,
     ) -> Result<Self::Actor, actor_error!(Self::Actor)> {
         // NOTE: this can't be sent to another thread, it's unblock that will send it to
         // a worker thread. It would be really nice if this could lock stdin for performance
@@ -81,7 +82,7 @@ pub struct Stdin {
 
 impl Stdin {
     fn new(
-        ctl: &mut PreControl<'_, Stdin>,
+        ctl: &mut HatchControl<'_, Stdin>,
         send_to: SecretAddress<Line>,
         source: impl AsyncBufRead + 'static,
     ) -> Self {
@@ -130,7 +131,7 @@ impl Stdin {
             }
         })
         .instrument(deferred_info_span!("bg_job"))
-        .pre_start(ctl);
+        .start(ctl);
 
         Self { bomb }
     }
@@ -143,8 +144,13 @@ impl Actor for Stdin {
 
 impl Receive<Interrupt> for Stdin {
     type Retval = ();
+    const PRIORITY: crate::Prio = crate::Prio::MAX;
 
-    async fn receive(&mut self, _msg: Interrupt, ctl: &mut Control<Self>) -> Self::Retval {
+    async fn receive(
+        &mut self,
+        _msg: Interrupt,
+        ctl: &mut ReceiveControl<'_, Self>,
+    ) -> Self::Retval {
         tracing::debug!("Interrupt message received");
         ctl.close_and_clear_mailbox();
         self.bomb.detonate();
@@ -169,7 +175,7 @@ mod tests {
 
         async fn hatch(
             self,
-            ctl: &mut PreControl<'_, Self::Actor>,
+            ctl: &mut HatchControl<'_, Self::Actor>,
         ) -> Result<Self::Actor, actor_error!(Self::Actor)> {
             let input = BufReader::new(self.data);
             Ok(Stdin::new(ctl, self.send_to, input))

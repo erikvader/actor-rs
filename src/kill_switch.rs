@@ -158,8 +158,8 @@ mod tests {
 
         switch.detonate();
         assert!(bomb.has_exploded());
-        assert_future_ready!(pin bomb.wait(), ());
-        assert_future_ready!(pin bomb.wait(), ());
+        assert_future_ready!(pin bomb.wait(), == ());
+        assert_future_ready!(pin bomb.wait(), == ());
     }
 
     #[test]
@@ -183,10 +183,10 @@ mod tests {
 
         switch.detonate();
         assert!(bomb.has_exploded());
-        assert_future_ready!(pin bomb.wait(), ());
+        assert_future_ready!(pin bomb.wait(), == ());
 
         drop(switch);
-        assert_future_ready!(pin bomb.wait(), ());
+        assert_future_ready!(pin bomb.wait(), == ());
     }
 
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         let s = fuf::ready(1);
         let mut s = pin!(bomb.attach_future(s).pending_once());
         assert_future_pending!(s);
-        assert_future_ready!(s, Tick::Tock(1));
+        assert_future_ready!(s, == Tick::Tock(1));
     }
 
     #[test]
@@ -228,7 +228,7 @@ mod tests {
         let s = fuf::lazy(|_| panic!("I got polled!"));
         let mut s = pin!(bomb.attach_future(s));
         switch.detonate();
-        assert_future_ready!(s, Tick::Boom);
+        assert_future_ready!(s, == Tick::Boom);
     }
 
     #[test]
@@ -240,6 +240,6 @@ mod tests {
 
         assert_future_pending!(s);
         switch.detonate();
-        assert_future_ready!(s, Tick::Boom);
+        assert_future_ready!(s, == Tick::Boom);
     }
 }

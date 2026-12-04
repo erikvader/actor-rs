@@ -30,10 +30,16 @@ fn setup_tracing(use_ansi: bool) {
 
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::filter::Targets;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
-    let global_filter = Targets::new().with_default(LevelFilter::TRACE);
-    let fmt_filter = LevelFilter::TRACE;
+    // NOTE: let the formatter decide what is enabled or not. The rootcause layer only wants spans,
+    // so if the formatter doesn't want to log TRACE events, then those will get disabled completely
+    // with Interest::never, but TRACE spans will still be enabled so the rootcause layer can use
+    // them. My fear was that TRACE events would still trigger the subscriber even though nothing is
+    // going to do anything with them, but that shouldn't be the case with this setup.
+    let fmt_filter = "debug".parse::<Targets>().expect("invalid filter");
+    let cause_filter = filter_fn(|meta| meta.is_span()).with_max_level_hint(LevelFilter::TRACE);
 
     // TODO: setup with systemd if started from a service
     let fmt = tracing_subscriber::fmt::layer()
@@ -44,15 +50,25 @@ fn setup_tracing(use_ansi: bool) {
 
     tracing_subscriber::registry()
         .with(fmt)
-        .with(rootcause_tracing::RootcauseLayer)
+        .with(rootcause_tracing::RootcauseLayer.with_filter(cause_filter))
         // NOTE: this is last to filter out spans as early as possible. There is first a filtering
         // step that goes outside in (each .with wraps what they're are called on), as soon as a
         // layer says interest::never it short circuits and the span is disabled. Then, the second
         // step is when events are processed, and that is inside out, because the events needs to be
         // registered in the registry first. So that needs to be taken into account if layers depend
         // on each other.
-        .with(global_filter)
+        // .with(Targets::new().with_default(LevelFilter::TRACE)
         .init();
+
+    // NOTE: these are used to debug active levels on spans and traces. If no layer wants a
+    // particular event or span, then it is forever disabled and will not query the subscriber
+    // again.
+    // eprintln!("TRACE span: {}", tracing::span_enabled!(Level::TRACE));
+    // eprintln!("TRACE event: {}", tracing::event_enabled!(Level::TRACE));
+    // eprintln!("DEBUG span: {}", tracing::span_enabled!(Level::DEBUG));
+    // eprintln!("DEBUG event: {}", tracing::event_enabled!(Level::DEBUG));
+    // eprintln!("INFO span: {}", tracing::span_enabled!(Level::INFO));
+    // eprintln!("INFO event: {}", tracing::event_enabled!(Level::INFO));
 }
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
@@ -218,18 +234,16 @@ fn inner_main(signals: &Signals) -> Result<(), Report> {
         let signals = signals.registry();
         async |ctl| {
             let printer_adr = ctl
-                .pre_summon(actors::logger::Logger.span(actor_rs::deferred_info_span!("logger2")))
+                .summon(actors::logger::Logger.span(actor_rs::deferred_info_span!("logger2")))
                 .aggregate();
 
-            ctl.pre_summon(
-                actors::stdin::StdinEgg::new(printer_adr.secret()).interruptable(signals),
-            )
-            .aggregate();
+            ctl.summon(actors::stdin::StdinEgg::new(printer_adr.secret()).interruptable(signals))
+                .aggregate();
 
             let pegg = actors::process::ProcessEgg::new("sh")
                 .arg("-c")
                 .arg("echo hej");
-            ctl.pre_summon(pegg).aggregate();
+            ctl.summon(pegg).aggregate();
 
             Ok(())
         }

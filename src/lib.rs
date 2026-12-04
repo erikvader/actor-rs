@@ -12,7 +12,12 @@ pub mod fmt_utils;
 mod heart;
 mod kill_switch;
 pub mod signals;
+
+pub use stream_utils::YieldPolicy;
 mod stream_utils;
+
+pub use priority_channel::Prio;
+mod priority_channel;
 
 // NOTE: this will be part of the public API
 pub use rootcause;

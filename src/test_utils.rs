@@ -79,6 +79,12 @@ macro_rules! assert_future_ready {
         let mut fut = core::pin::pin!($fut);
         assert_future_ready!(fut, $($args)+)
     }};
+    ($fut:expr, match $pat:pat) => {{
+        #![allow(clippy::redundant_pattern_matching,
+                 reason = "rustc sometimes think that a simple .is_err() is enough")]
+        // TODO: include the left-hand side in the error output somehow
+        assert_future_ready!($fut, res => matches!(res, $pat))
+    }};
     ($fut:expr, $param:ident => $pred:expr) => {{
         use core::future::Future;
         let fut = core::pin::Pin::new(&mut $fut);
@@ -92,7 +98,7 @@ macro_rules! assert_future_ready {
             core::task::Poll::Pending => panic!("Future is not ready"),
         }
     }};
-    ($fut:expr, $expected:expr) => {{
+    ($fut:expr, == $expected:expr) => {{
         use core::future::Future;
         let fut = core::pin::Pin::new(&mut $fut);
         let res = fut.poll(&mut futures_test::task::noop_context());
