@@ -12,6 +12,7 @@ pub mod adhoc;
 pub mod logger;
 pub mod process;
 pub mod stdin;
+pub mod unix_dgram;
 
 // TODO: create an actor that multiplexes, or load balances. It should take another actor that is
 // cloneable and spawn it a couple of times. It should then keep track of all of their addresses and

@@ -66,6 +66,17 @@ impl Bomb {
         }
     }
 
+    pub async fn attach_try_future<T, E>(
+        &self,
+        fut: impl Future<Output = Result<T, E>>,
+    ) -> Result<Tick<T>, E> {
+        match self.attach_future(fut).await {
+            Tick::Boom => Ok(Tick::Boom),
+            Tick::Tock(Ok(t)) => Ok(Tick::Tock(t)),
+            Tick::Tock(Err(e)) => Err(e),
+        }
+    }
+
     pub fn attach_stream<S: Stream>(&self, stream: S) -> AttachedStream<S> {
         AttachedStream {
             stream,

@@ -433,7 +433,8 @@ impl Receive<InputLine> for Process<Piped> {
         _ctl: &mut ReceiveControl<'_, Self>,
     ) -> Self::Retval {
         // NOTE: this write can hang, which isn't good, but the termination message will send a
-        // sigterm to the process, which will kill it and unblock the actor loop.
+        // sigterm to the process, which will kill it and unblock the actor loop. An alternative
+        // would have been to use a Bomb instead, but it felt like kaka på kaka.
         let InputLine(msg) = msg;
         let msg = msg + "\n";
         if let Err(err) = self
@@ -444,11 +445,11 @@ impl Receive<InputLine> for Process<Piped> {
             .write(msg.as_bytes())
             .await
         {
-            // NOTE: i think this pretty much only can error if the process has died already.
+            // TODO: i think this pretty much only can error if the process has died already.
             // Logging the error to make sure.
             tracing::debug!(
                 error = &err as &dyn std::error::Error,
-                "Failed to write to process"
+                "Failed to write to process. Remove me?"
             );
         }
     }

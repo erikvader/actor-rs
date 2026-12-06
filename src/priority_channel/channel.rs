@@ -15,6 +15,7 @@ struct Shared<T> {
     critical: Mutex<Critical<T>>,
     sender_event: Event,
     receiver_event: Event,
+    closed_event: Event,
 }
 
 impl<T> Shared<T> {
@@ -22,6 +23,7 @@ impl<T> Shared<T> {
         Self {
             receiver_event: Event::new(),
             sender_event: Event::new(),
+            closed_event: Event::new(),
             critical: Mutex::new(Critical::new(heap)),
         }
     }
@@ -82,6 +84,7 @@ impl<T> Drop for Receiver<T> {
             critical.closed = true;
             drop(critical);
             self.shared.sender_event.notify(usize::MAX);
+            self.shared.closed_event.notify(usize::MAX);
         }
     }
 }
@@ -120,8 +123,8 @@ impl<T> Receiver<T> {
             None if critical.num_senders == 0 => {
                 critical.closed = true;
                 drop(critical);
-                // NOTE: there should not be any non-weak senders alive here trying to send
-                // anything, so the sender_event doesn't need to be notified.
+                self.shared.sender_event.notify(usize::MAX);
+                self.shared.closed_event.notify(usize::MAX);
                 self.shared.receiver_event.notify(usize::MAX);
                 Err(RecvError)
             }
@@ -305,6 +308,12 @@ impl<T> Sender<T> {
     pub fn len(&self) -> usize {
         self.inner.len()
     }
+
+    pub async fn wait_until_closed(self) {
+        let weak = self.downgrade();
+        drop(self);
+        weak.wait_until_closed().await
+    }
 }
 
 pub(crate) struct WeakSender<T> {
@@ -343,6 +352,7 @@ impl<T> WeakSender<T> {
         drop(crit);
 
         self.shared.sender_event.notify(usize::MAX);
+        self.shared.closed_event.notify(usize::MAX);
         self.shared.receiver_event.notify(usize::MAX);
         !was_closed
     }
@@ -375,6 +385,22 @@ impl<T> WeakSender<T> {
 
     pub fn len(&self) -> usize {
         self.lock().heap.len()
+    }
+
+    pub async fn wait_until_closed(&self) {
+        loop {
+            if self.is_closed() {
+                break;
+            }
+
+            listener!(self.shared.closed_event => listener);
+
+            if self.is_closed() {
+                break;
+            }
+
+            listener.await;
+        }
     }
 }
 
@@ -513,5 +539,15 @@ mod tests {
         assert!(snd.is_closed());
         assert!(snd.is_implicitly_closed());
         assert!(!snd.is_explicitly_closed());
+    }
+
+    #[test]
+    fn receiver_decides_when_the_channel_is_closed() {
+        let (snd, rcv) = unbounded::<()>();
+        let mut wait_fut = std::pin::pin!(snd.wait_until_closed());
+        assert_future_pending!(wait_fut);
+
+        assert_future_ready!(pin rcv.recv(), match Err(_));
+        assert_future_ready!(wait_fut);
     }
 }

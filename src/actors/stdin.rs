@@ -90,6 +90,21 @@ impl Stdin {
 
         Job::new({
             let bomb = bomb.clone();
+            let send_to = send_to.downgrade();
+            // TODO: is it too much to make an attach_future on SecretSend as well? It will
+            // interrupt the future if the destionation is closed. It feels much to create a job
+            // just for this, but i don't know if an attach will make the code easier
+            async move { bomb.attach_future(send_to.wait_until_closed()).await }
+        })
+        .then(async |me: &mut Self, ctl, _| {
+            ctl.close_and_clear_mailbox();
+            me.bomb.detonate();
+        })
+        .instrument(deferred_info_span!("dest"))
+        .start(ctl);
+
+        Job::new({
+            let bomb = bomb.clone();
             async move {
                 let mut res = Ok(());
                 let mut lines = pin!(bomb.attach_stream(source.lines()));
@@ -123,8 +138,9 @@ impl Stdin {
                 res
             }
         })
-        .then(async |_: &mut Self, ctl: &mut _, res: Result<(), _>| {
-            ctl.close_mailbox();
+        .then(async |me: &mut Self, ctl: &mut _, res: Result<(), _>| {
+            ctl.close_and_clear_mailbox();
+            me.bomb.detonate();
             if let Err(err) = res {
                 let prev = ctl.corpse_mut().replace(err);
                 assert!(prev.is_none());

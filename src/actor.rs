@@ -92,14 +92,14 @@ pub trait Actor: Sized + 'static {
     // https://github.com/rust-lang/rust/issues/29661
     // NOTE: Whether this is std::error::Error, Clone, Send etc. is optional. The different address
     // types will just have different capabilities, this is on purpose.
-    type Corpse: Corpse + Default;
+    type Corpse: Corpse + Default; // = NoError
     // NOTE: I don't know it it's a mistake to initialize these with default instead of a custom
     // method on the hatchable trait, but i want to do it like this for simplicity, and I don't
     // think a more complicated init is needed.
     // NOTE: This must be clone and Send so it don't interfere with the requirements of AdrCore. The
     // Send requirement can probably be removed to make the sendness of SecretAddress optional, not
     // sure if it is worth it.
-    type Aux: Send + Clone + Default;
+    type Aux: Send + Clone + Default; // = ()
 
     #[expect(
         async_fn_in_trait,
@@ -964,8 +964,6 @@ mod builder {
 
 pub use corpse::{Corpse, MultiReport, MultiReportCollect, NoError, OneError, OneReport};
 mod corpse {
-    use std::convert::Infallible;
-
     use rootcause::{
         IntoReportCollection, Report,
         markers::{Cloneable, SendSync},
@@ -1026,9 +1024,16 @@ mod corpse {
     impl<C: ?Sized> OneReport<C> {
         pub fn replace(
             &mut self,
-            error: impl Into<Report<C, Cloneable>>,
-        ) -> Option<Report<C, Cloneable>> {
+            error: impl Into<<Self as Corpse>::Error>,
+        ) -> Option<<Self as Corpse>::Error> {
             self.inner.replace(error.into())
+        }
+
+        pub fn capture<F, T>(&mut self, func: F) -> Result<T, Option<<Self as Corpse>::Error>>
+        where
+            F: FnOnce() -> Result<T, <Self as Corpse>::Collect>,
+        {
+            func().map_err(|new_err| self.replace(new_err))
         }
     }
 
@@ -1036,7 +1041,7 @@ mod corpse {
     pub struct NoError;
 
     impl Corpse for NoError {
-        type Error = Infallible;
+        type Error = !;
         type Collect = Self::Error;
 
         fn into_error(self) -> Option<Self::Error> {
@@ -1058,6 +1063,35 @@ mod corpse {
             Self {
                 errors: ReportCollection::new(),
             }
+        }
+    }
+
+    impl<T, C: ?Sized> Extend<T> for MultiReport<C>
+    where
+        T: Into<Report<C, Cloneable>>,
+    {
+        fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+            for i in iter {
+                self.push(i);
+            }
+        }
+    }
+
+    impl<C: ?Sized> MultiReport<C> {
+        pub fn push(&mut self, error: impl Into<Report<C, Cloneable>>) {
+            self.errors.push(error.into());
+        }
+
+        pub fn capture<F, T>(&mut self, func: F) -> Option<T>
+        where
+            F: FnOnce() -> Result<T, <Self as Corpse>::Collect>,
+        {
+            func()
+                .map_err(|new_errs| {
+                    let new_errs: <Self as Corpse>::Error = new_errs.into();
+                    self.extend(new_errs);
+                })
+                .ok()
         }
     }
 
@@ -1083,12 +1117,6 @@ mod corpse {
     {
         fn from(value: T) -> Self {
             Self(value.into_report_collection())
-        }
-    }
-
-    impl<C: ?Sized> MultiReport<C> {
-        pub fn push(&mut self, error: impl Into<Report<C, Cloneable>>) {
-            self.errors.push(error.into());
         }
     }
 
@@ -1314,6 +1342,10 @@ mod adr_core {
             self.sender.is_closed()
         }
 
+        pub async fn wait_until_closed(self) {
+            self.sender.wait_until_closed().await
+        }
+
         pub(crate) fn is_implicitly_closed(&self) -> bool {
             self.sender.is_implicitly_closed()
         }
@@ -1457,6 +1489,10 @@ mod adr_core {
 
         pub(crate) fn close(&self) -> bool {
             self.sender.close()
+        }
+
+        pub async fn wait_until_closed(&self) {
+            self.sender.wait_until_closed().await
         }
     }
 
@@ -2398,24 +2434,23 @@ impl<A: Actor, S: Scope> GenericAddress<A, S> {
     }
 }
 
-pub use secret_adr::{Multi, SecretAddress};
+pub use secret_adr::{Multi, SecretAddress, WeakSecretAddress};
 mod secret_adr {
     use super::{
         Actor, AdrCore, CanSendTicket, GenericAddress, Receive, Scope, SendError, TrySendError,
-        UnsafeSendWrapper,
+        UnsafeSendWrapper, WeakAdrCore,
     };
     use futures_core::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use static_assertions::{assert_impl_all, assert_not_impl_any};
     use std::{marker::PhantomData, rc::Rc};
 
-    // TODO: create a weak secret address?
     // TODO: will the T type_name get included somewhere in the debug output?
     #[derive(derive_more::Debug)]
     pub struct SecretAddress<T> {
         #[debug("Box<dyn>")]
         secret: Box<dyn SecretSend<T> + Send>,
-        #[debug(skip)] // TODO: is #[debug(ignore)] different?
+        #[debug(skip)]
         _scope: PhantomData<T>,
     }
     assert_not_impl_any!(SecretAddress<Rc<()>>: Send);
@@ -2443,6 +2478,19 @@ mod secret_adr {
             self.secret.send_blocking(msg)
         }
 
+        pub fn downgrade(&self) -> WeakSecretAddress<T> {
+            WeakSecretAddress {
+                secret: self.secret.to_weak_secret_send(),
+                _scope: self._scope,
+            }
+        }
+
+        pub async fn wait_until_closed(self) {
+            let weak = self.downgrade();
+            drop(self);
+            weak.wait_until_closed().await
+        }
+
         #[cfg(test)]
         pub(crate) fn new_channel() -> (Self, async_channel::Receiver<T>)
         where
@@ -2457,6 +2505,32 @@ mod secret_adr {
         }
     }
 
+    #[derive(derive_more::Debug)]
+    // TODO: will the T type_name get included somewhere in the debug output?
+    pub struct WeakSecretAddress<T> {
+        #[debug("Box<dyn>")]
+        secret: Box<dyn SecretSend<T> + Send>,
+        #[debug(skip)]
+        _scope: PhantomData<T>,
+    }
+    assert_not_impl_any!(WeakSecretAddress<Rc<()>>: Send);
+    assert_impl_all!(WeakSecretAddress<()>: Send);
+
+    impl<T> Clone for WeakSecretAddress<T> {
+        fn clone(&self) -> Self {
+            Self {
+                secret: self.secret.clone(),
+                _scope: self._scope,
+            }
+        }
+    }
+
+    impl<T> WeakSecretAddress<T> {
+        pub async fn wait_until_closed(&self) {
+            self.secret.wait_until_closed().await
+        }
+    }
+
     trait SecretSend<T> {
         // RANT: this can't be a simple async fn, cuz that is not object safe...
         fn send<'a>(&'a self, msg: T) -> LocalBoxFuture<'a, Result<(), SendError>>
@@ -2465,6 +2539,8 @@ mod secret_adr {
         fn try_send(&self, msg: T) -> Result<(), TrySendError>;
         fn send_blocking(&self, msg: T) -> Result<(), SendError>;
         fn clone_secret_send(&self) -> Box<dyn SecretSend<T> + Send>;
+        fn to_weak_secret_send(&self) -> Box<dyn SecretSend<T> + Send>;
+        fn wait_until_closed(&self) -> LocalBoxFuture<'_, ()>;
     }
 
     impl<A, S, T> SecretSend<T> for (UnsafeSendWrapper<PhantomData<S>>, AdrCore<A>)
@@ -2494,6 +2570,59 @@ mod secret_adr {
         fn send_blocking(&self, msg: T) -> Result<(), SendError> {
             self.1.send_blocking_ticket::<S, T>(msg)
         }
+
+        fn to_weak_secret_send(&self) -> Box<dyn SecretSend<T> + Send> {
+            let weak = self.1.downgrade();
+            // SAFETY: the scope already was in a wrapper, this is just a copy
+            let scope = unsafe { UnsafeSendWrapper::new(PhantomData::<S>) };
+            let copy = (scope, weak);
+            Box::new(copy)
+        }
+
+        fn wait_until_closed(&self) -> LocalBoxFuture<'_, ()> {
+            // TODO:
+            todo!()
+        }
+    }
+
+    impl<A, S, T> SecretSend<T> for (UnsafeSendWrapper<PhantomData<S>>, WeakAdrCore<A>)
+    where
+        A: Receive<T>,
+        S: CanSendTicket<A, T>,
+    {
+        fn send<'a>(&'a self, msg: T) -> LocalBoxFuture<'a, Result<(), SendError>>
+        where
+            T: 'a,
+        {
+            // TODO: i don't like that i have to upgrade everytime to send something. I don't know
+            // if i like how AdrCore and priority_channel::Sender are divided into two structs. Why
+            // can't the weak ones send? Nothing is stopping them?
+            async { self.1.upgrade().send_ticket::<S, T>(msg).await }.boxed_local()
+        }
+
+        fn clone_secret_send(&self) -> Box<dyn SecretSend<T> + Send> {
+            let core = self.1.clone();
+            // SAFETY: the scope already was in a wrapper, this is just a copy
+            let scope = unsafe { UnsafeSendWrapper::new(PhantomData::<S>) };
+            let copy: Self = (scope, core);
+            Box::new(copy)
+        }
+
+        fn try_send(&self, msg: T) -> Result<(), TrySendError> {
+            self.1.upgrade().try_send_ticket::<S, T>(msg)
+        }
+
+        fn send_blocking(&self, msg: T) -> Result<(), SendError> {
+            self.1.upgrade().send_blocking_ticket::<S, T>(msg)
+        }
+
+        fn to_weak_secret_send(&self) -> Box<dyn SecretSend<T> + Send> {
+            self.clone_secret_send()
+        }
+
+        fn wait_until_closed(&self) -> LocalBoxFuture<'_, ()> {
+            self.1.wait_until_closed().boxed_local()
+        }
     }
 
     #[cfg(test)]
@@ -2521,6 +2650,16 @@ mod secret_adr {
 
         fn send_blocking(&self, msg: T) -> Result<(), SendError> {
             self.1.send_blocking(msg).map_err(Into::into)
+        }
+
+        fn to_weak_secret_send(&self) -> Box<dyn SecretSend<T> + Send> {
+            // TODO:
+            todo!()
+        }
+
+        fn wait_until_closed(&self) -> LocalBoxFuture<'_, ()> {
+            // TODO:
+            todo!()
         }
     }
 
@@ -2572,6 +2711,16 @@ mod secret_adr {
             let scope = unsafe { UnsafeSendWrapper::new(PhantomData::<S>) };
             let copy: Self = (scope, core, ());
             Box::new(copy)
+        }
+
+        fn to_weak_secret_send(&self) -> Box<dyn SecretSend<Multi<T1, T2>> + Send> {
+            // TODO:
+            todo!()
+        }
+
+        fn wait_until_closed(&self) -> LocalBoxFuture<'_, ()> {
+            // TODO:
+            todo!()
         }
     }
 
