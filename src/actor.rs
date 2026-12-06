@@ -1453,7 +1453,8 @@ mod adr_core {
     }
 
     pub(super) struct WeakAdrCore<A: Actor> {
-        sender: channel::WeakSender<ErasedDeliverable<A>>,
+        // TODO:
+        sender: channel::Sender<ErasedDeliverable<A>>,
         id: Id,
         aux: A::Aux,
     }
@@ -1492,7 +1493,8 @@ mod adr_core {
         }
 
         pub async fn wait_until_closed(&self) {
-            self.sender.wait_until_closed().await
+            // TODO:
+            todo!()
         }
     }
 

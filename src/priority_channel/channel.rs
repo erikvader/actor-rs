@@ -47,21 +47,21 @@ impl<T> Critical<T> {
             closed: false,
             closed_explicit: false,
             heap,
-            num_senders: 1,
-            num_receivers: 1,
+            num_senders: 0,
+            num_receivers: 0,
         }
     }
 }
 
 #[derive(derive_more::Display, derive_more::Error, Debug)]
-#[display("The channel is closed, not more senders")]
+#[display("The channel is closed, no more senders")]
 pub(crate) struct RecvError;
 
 pub(crate) struct Receiver<T> {
     shared: Arc<Shared<T>>,
 }
-assert_impl_all!(Receiver<()>: Send);
-assert_not_impl_any!(Receiver<std::rc::Rc<()>>: Send);
+assert_impl_all!(Receiver<()>: Send, Sync);
+assert_not_impl_any!(Receiver<std::rc::Rc<()>>: Send, Sync);
 
 impl<T> Clone for Receiver<T> {
     fn clone(&self) -> Self {
@@ -77,8 +77,7 @@ impl<T> Clone for Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         let mut critical = self.lock();
-        debug_assert!(critical.num_receivers > 0);
-        critical.num_receivers -= 1;
+        critical.num_receivers = critical.num_receivers.strict_sub(1);
 
         if critical.num_receivers == 0 {
             critical.closed = true;
@@ -90,7 +89,10 @@ impl<T> Drop for Receiver<T> {
 }
 
 impl<T> Receiver<T> {
-    fn new_raw(shared: Arc<Shared<T>>) -> Self {
+    fn new_active(shared: Arc<Shared<T>>) -> Self {
+        let mut critical = shared.lock();
+        critical.num_receivers += 1;
+        drop(critical);
         Self { shared }
     }
 
@@ -149,10 +151,14 @@ impl<T> Receiver<T> {
         let crit = self.lock();
         crit.closed && crit.closed_explicit
     }
+
+    pub fn sender_count(&self) -> usize {
+        self.lock().num_senders
+    }
 }
 
 #[derive(derive_more::Display, derive_more::Error, Debug)]
-#[display("The channel is closed, not more receivers")]
+#[display("The channel is closed, no more receivers")]
 pub(crate) struct SendError<T> {
     pub item: T,
 }
@@ -161,57 +167,65 @@ pub(crate) struct SendError<T> {
 pub(crate) enum TrySendError<T> {
     #[display("The channel is full, try again later")]
     Full(T),
-    #[display("The channel is closed, not more receivers")]
+    #[display("The channel is closed, no more receivers")]
     Closed(T),
 }
 
 pub(crate) struct Sender<T> {
-    inner: WeakSender<T>,
+    shared: Arc<Shared<T>>,
+    active: bool,
 }
-assert_impl_all!(Sender<()>: Send);
-assert_not_impl_any!(Sender<std::rc::Rc<()>>: Send);
+assert_impl_all!(Sender<()>: Send, Sync);
+assert_not_impl_any!(Sender<std::rc::Rc<()>>: Send, Sync);
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
-        Self::new_inc(Arc::clone(&self.inner.shared))
+        if self.active {
+            self.upgrade()
+        } else {
+            self.downgrade()
+        }
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+
         let num_senders = {
             let mut critical = self.lock();
-            debug_assert!(critical.num_senders > 0);
-            critical.num_senders -= 1;
+            critical.num_senders = critical.num_senders.strict_sub(1);
             critical.num_senders
         };
 
         if num_senders == 0 {
-            self.inner.shared.receiver_event.notify(usize::MAX);
+            self.shared.receiver_event.notify(usize::MAX);
         }
     }
 }
 
 impl<T> Sender<T> {
-    fn new_inc(shared: Arc<Shared<T>>) -> Self {
+    fn new_active(shared: Arc<Shared<T>>) -> Self {
         let mut critical = shared.lock();
         critical.num_senders += 1;
         drop(critical);
-        Self::new_raw(shared)
+        Self {
+            shared,
+            active: true,
+        }
     }
 
-    fn new_raw(shared: Arc<Shared<T>>) -> Self {
+    fn new_inactive(shared: Arc<Shared<T>>) -> Self {
         Self {
-            inner: WeakSender::new(shared),
+            shared,
+            active: false,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Critical<T>> {
-        self.inner.lock()
-    }
-
-    fn shared(&self) -> &Shared<T> {
-        &self.inner.shared
+        self.shared.lock()
     }
 
     pub async fn send(&self, prio: Prio, mut item: T) -> Result<(), SendError<T>> {
@@ -222,7 +236,7 @@ impl<T> Sender<T> {
                 Err(TrySendError::Closed(i)) => return Err(SendError { item: i }),
             }
 
-            listener!(self.shared().sender_event => listener);
+            listener!(self.shared.sender_event => listener);
 
             match self.try_send(prio, item) {
                 Ok(()) => return Ok(()),
@@ -242,7 +256,7 @@ impl<T> Sender<T> {
                 Err(TrySendError::Closed(i)) => return Err(SendError { item: i }),
             }
 
-            listener!(self.shared().sender_event => listener);
+            listener!(self.shared.sender_event => listener);
 
             match self.try_send(prio, item) {
                 Ok(()) => return Ok(()),
@@ -256,6 +270,17 @@ impl<T> Sender<T> {
         }
     }
 
+    /// An inactive sender (see [`Sender::downgrade`]) does not count toward the
+    /// channel closing, but it may still attempt to send on a best-effort basis:
+    ///
+    /// - `Ok(())` means the item was enqueued and will be delivered to a receiver
+    ///   unless every receiver drops first (same guarantee as an active sender).
+    /// - `Err(TrySendError::Closed)` means a receiver has already observed the
+    ///   channel as closed (or `close()` was called). The item is returned; it is
+    ///   not silently dropped.
+    ///
+    /// Inactive sends are therefore not "lost silently" — they either succeed and
+    /// are delivered, or fail with `Closed`.
     pub fn try_send(&self, prio: Prio, item: T) -> Result<(), TrySendError<T>> {
         let mut critical = self.lock();
 
@@ -266,81 +291,26 @@ impl<T> Sender<T> {
         match critical.heap.push(prio, item) {
             Ok(()) => {
                 drop(critical);
-                self.shared().receiver_event.notify(1.additional());
+                self.shared.receiver_event.notify(1.additional());
                 Ok(())
             }
             Err(item) => Err(TrySendError::Full(item)),
         }
     }
 
-    pub fn close(&self) -> bool {
-        self.inner.close()
+    /// Whether this handle counts toward the channel's sender count (and therefore
+    /// keeps the channel open). Note that an inactive sender can still `try_send`;
+    /// `is_active()` does *not* mean "can send".
+    pub fn is_active(&self) -> bool {
+        self.active
     }
 
-    pub fn is_implicitly_closed(&self) -> bool {
-        self.inner.is_implicitly_closed()
+    pub fn downgrade(&self) -> Self {
+        Self::new_inactive(Arc::clone(&self.shared))
     }
 
-    pub fn is_explicitly_closed(&self) -> bool {
-        self.inner.is_explicitly_closed()
-    }
-
-    pub fn downgrade(&self) -> WeakSender<T> {
-        self.inner.clone()
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    pub fn receiver_count(&self) -> usize {
-        self.inner.receiver_count()
-    }
-
-    pub fn sender_count(&self) -> usize {
-        self.inner.sender_count()
-    }
-
-    pub fn capacity(&self) -> Option<NonZeroUsize> {
-        self.inner.capacity()
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub async fn wait_until_closed(self) {
-        let weak = self.downgrade();
-        drop(self);
-        weak.wait_until_closed().await
-    }
-}
-
-pub(crate) struct WeakSender<T> {
-    shared: Arc<Shared<T>>,
-}
-assert_impl_all!(WeakSender<()>: Send);
-assert_not_impl_any!(WeakSender<std::rc::Rc<()>>: Send);
-
-impl<T> Clone for WeakSender<T> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-}
-
-impl<T> WeakSender<T> {
-    fn new(shared: Arc<Shared<T>>) -> Self {
-        Self { shared }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Critical<T>> {
-        self.shared.lock()
-    }
-
-    pub fn upgrade(&self) -> Sender<T> {
-        Sender::new_inc(Arc::clone(&self.shared))
+    pub fn upgrade(&self) -> Self {
+        Sender::new_active(Arc::clone(&self.shared))
     }
 
     pub fn close(&self) -> bool {
@@ -387,19 +357,37 @@ impl<T> WeakSender<T> {
         self.lock().heap.len()
     }
 
-    pub async fn wait_until_closed(&self) {
-        loop {
-            if self.is_closed() {
-                break;
+    /// Waits until the channel is closed.
+    ///
+    /// Because the `closed` flag is only set when a receiver observes the
+    /// channel as empty with no remaining senders (or on explicit `close()`),
+    /// this future will not resolve if the receiver is idle and never polls
+    /// again. Pair with a receiver that drains until `Err` if you need a
+    /// guarantee.
+    ///
+    /// Additionally, an inactive sender that keeps successfully `try_send`-ing
+    /// will keep the heap non-empty, which prevents a receiver from observing the
+    /// closed state — so this future may not resolve until all senders (active or
+    /// not) stop sending and a receiver drains the heap.
+    pub fn wait_until_closed(mut self) -> impl Future<Output = ()> {
+        if self.active {
+            self = self.downgrade();
+        }
+
+        async move {
+            loop {
+                if self.is_closed() {
+                    break;
+                }
+
+                listener!(self.shared.closed_event => listener);
+
+                if self.is_closed() {
+                    break;
+                }
+
+                listener.await;
             }
-
-            listener!(self.shared.closed_event => listener);
-
-            if self.is_closed() {
-                break;
-            }
-
-            listener.await;
         }
     }
 }
@@ -411,15 +399,15 @@ pub(crate) fn bounded_raw<T>(capacity: usize) -> Option<(Sender<T>, Receiver<T>)
 
 pub(crate) fn bounded<T>(capacity: NonZeroUsize) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared::new(Heap::bounded(capacity)));
-    let snd = Sender::new_raw(Arc::clone(&shared));
-    let rcv = Receiver::new_raw(shared);
+    let snd = Sender::new_active(Arc::clone(&shared));
+    let rcv = Receiver::new_active(shared);
     (snd, rcv)
 }
 
 pub(crate) fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared::new(Heap::unbounded()));
-    let snd = Sender::new_raw(Arc::clone(&shared));
-    let rcv = Receiver::new_raw(shared);
+    let snd = Sender::new_active(Arc::clone(&shared));
+    let rcv = Receiver::new_active(shared);
     (snd, rcv)
 }
 
@@ -544,10 +532,93 @@ mod tests {
     #[test]
     fn receiver_decides_when_the_channel_is_closed() {
         let (snd, rcv) = unbounded::<()>();
+        assert!(snd.is_active());
         let mut wait_fut = std::pin::pin!(snd.wait_until_closed());
+        assert_eq!(0, rcv.sender_count());
         assert_future_pending!(wait_fut);
+        assert_eq!(0, rcv.sender_count());
 
         assert_future_ready!(pin rcv.recv(), match Err(_));
         assert_future_ready!(wait_fut);
+    }
+
+    #[test]
+    fn cloning_an_inactive_sender_produces_an_inactive_sender() {
+        let (snd, rcv) = unbounded::<()>();
+        assert!(snd.is_active());
+        assert_eq!(rcv.sender_count(), 1);
+        let snd2 = snd.clone();
+        assert_eq!(rcv.sender_count(), 2);
+        assert!(snd2.is_active());
+
+        let inac = snd.downgrade();
+        assert_eq!(rcv.sender_count(), 2);
+        assert!(!inac.is_active());
+        let inac2 = inac.clone();
+        assert_eq!(rcv.sender_count(), 2);
+        assert!(!inac2.is_active());
+
+        drop(inac);
+        assert_eq!(rcv.sender_count(), 2);
+        drop(inac2);
+        assert_eq!(rcv.sender_count(), 2);
+        drop(snd2);
+        assert_eq!(rcv.sender_count(), 1);
+        drop(snd);
+        assert_eq!(rcv.sender_count(), 0);
+    }
+
+    #[test]
+    fn inactive_sender_can_send_until_receiver_observes_close() {
+        let (snd, rcv) = unbounded::<i32>();
+        let weak = snd.downgrade();
+        drop(snd);
+        assert_eq!(rcv.sender_count(), 0);
+
+        assert!(!rcv.is_closed());
+        assert!(weak.try_send(Prio::DEFAULT, 1).is_ok());
+
+        assert_eq!(rcv.try_recv().unwrap(), Some(1));
+        assert!(rcv.try_recv().is_err());
+        assert!(rcv.is_closed());
+
+        assert!(matches!(
+            weak.try_send(Prio::DEFAULT, 2),
+            Err(TrySendError::Closed(2))
+        ));
+    }
+
+    #[test]
+    fn inactive_sender_loses_race_with_receiver() {
+        let (snd, rcv) = unbounded::<i32>();
+        let weak = snd.downgrade();
+        drop(snd);
+        assert_eq!(rcv.sender_count(), 0);
+
+        assert!(rcv.try_recv().is_err());
+        assert!(rcv.is_closed());
+
+        assert!(matches!(
+            weak.try_send(Prio::DEFAULT, 1),
+            Err(TrySendError::Closed(1))
+        ));
+    }
+
+    #[test]
+    fn wait_until_closed_waits_for_inactive_senders_to_finish() {
+        let (snd, rcv) = unbounded::<i32>();
+        let weak = snd.downgrade();
+        let mut fut = std::pin::pin!(snd.wait_until_closed());
+        assert_future_pending!(fut);
+        assert_eq!(rcv.sender_count(), 0);
+
+        weak.try_send(Prio::DEFAULT, 1).unwrap();
+        assert_future_pending!(fut);
+
+        assert_eq!(rcv.try_recv().unwrap(), Some(1));
+        assert_future_pending!(fut);
+
+        assert!(rcv.try_recv().is_err());
+        assert_future_ready!(fut);
     }
 }
