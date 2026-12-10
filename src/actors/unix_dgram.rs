@@ -10,7 +10,7 @@ use rootcause_tracing::SpanExt;
 use crate::{
     actor::{Actor, HatchControl, Hatchable, LeaveControl, MultiReport, bg_job::Job},
     deferred_info_span,
-    kill_switch::{Bomb, Tick},
+    kill_switch::Bomb,
 };
 
 // TODO: secret send should check whether the receiver is closed
@@ -117,7 +117,7 @@ impl Hatchable for UnixDgramEgg {
                 // RANT: there is no stable api to detect whether the data was truncated, it is
                 // possible though with the MSG_TRUNC flag.
                 let mut buf = vec![0; buf_size];
-                while let Tick::Tock((bytes_read, sending_addr)) = bomb
+                while let Some((bytes_read, sending_addr)) = bomb
                     .attach_try_future(socket.recv_from(&mut buf))
                     .await
                     .context(UnixDgramError::Receive)

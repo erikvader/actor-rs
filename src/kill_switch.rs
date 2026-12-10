@@ -1,10 +1,7 @@
-use std::{
-    pin::{Pin, pin},
-    task::Poll,
-};
+use std::{pin::Pin, task::Poll};
 
 use async_channel as channel;
-use futures_core::{FusedStream, Stream};
+use futures_core::Stream;
 use pin_project::pin_project;
 
 #[derive(Clone)]
@@ -21,9 +18,17 @@ impl Switch {
 #[derive(Clone)]
 pub struct Bomb {
     // RANT: this channel is !Unpin even though it doesn't have to be
+    // TODO: now when this crate depends on event-listener, couldn't a bomb just be an atomicbool
+    // instead of a channel?
     inner: channel::Receiver<()>,
     // NOTE: keep itself alive, only explicit detonates will explode this bomb
     switch: Switch,
+}
+
+impl Default for Bomb {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Bomb {
@@ -36,17 +41,16 @@ impl Bomb {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "not used outside of tests yet"))]
     pub fn has_exploded(&self) -> bool {
         self.inner.is_closed()
     }
 
-    pub async fn wait(&self) {
+    pub fn wait(&self) -> Wait<'_> {
         // NOTE: this can wait forever if there are no external switches, since there is at least
         // one sender always. But since this function is borrowing &self, then there can be other
         // references to self that could create new switches.
-        if let Ok(()) = self.inner.recv().await {
-            panic!("Nothing is ever sent here");
+        Wait {
+            receiver: self.inner.recv(),
         }
     }
 
@@ -58,102 +62,129 @@ impl Bomb {
         self.switch.detonate();
     }
 
-    pub async fn attach_future<T>(&self, fut: impl Future<Output = T>) -> Tick<T> {
-        // HACK: this select will always prioritize the left future
-        match futures_util::future::select(pin!(self.wait()), pin!(fut)).await {
-            futures_util::future::Either::Left(((), _)) => Tick::Boom,
-            futures_util::future::Either::Right((val, _)) => Tick::Tock(val),
-        }
-    }
-
     pub async fn attach_try_future<T, E>(
         &self,
         fut: impl Future<Output = Result<T, E>>,
-    ) -> Result<Tick<T>, E> {
-        match self.attach_future(fut).await {
-            Tick::Boom => Ok(Tick::Boom),
-            Tick::Tock(Ok(t)) => Ok(Tick::Tock(t)),
-            Tick::Tock(Err(e)) => Err(e),
+    ) -> Result<Option<T>, E> {
+        self.attach_future(fut).await.transpose()
+    }
+
+    pub fn attach_stream<S: Stream>(&self, stream: S) -> Primed<S, Wait<'_>> {
+        Primed {
+            future: stream,
+            interrupt: self.wait(),
         }
     }
 
-    pub fn attach_stream<S: Stream>(&self, stream: S) -> AttachedStream<S> {
-        AttachedStream {
-            stream,
-            wait: self.inner.clone(),
-            done: false,
+    pub fn attach_future<F>(&self, fut: F) -> Primed<MapSome<F>, Wait<'_>>
+    where
+        F: Future,
+    {
+        Primed {
+            future: MapSome(fut),
+            interrupt: self.wait(),
         }
     }
 }
 
-impl Default for Bomb {
-    fn default() -> Self {
-        Self::new()
-    }
+// TODO: make this and everything else Fused somehow?
+#[pin_project]
+#[must_use = "futures do nothing without being polled"]
+pub struct Wait<'a> {
+    #[pin]
+    receiver: channel::Recv<'a, ()>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Tick<T> {
-    Tock(T),
-    // TODO: mimic futures_util::select and return the future/stream here? The future would need to
-    // be Unpin so it can move out of Pin safely and be returned.
-    Boom,
+impl Future for Wait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if let Ok(()) = std::task::ready!(this.receiver.poll(cx)) {
+            panic!("Nothing is ever sent here");
+        } else {
+            Poll::Ready(())
+        }
+    }
 }
 
 #[pin_project]
-#[must_use = "Streams do nothing without being polled"]
-pub struct AttachedStream<S> {
+#[must_use = "Streams/futures do nothing without being polled"]
+pub struct Primed<F, I> {
     #[pin]
-    stream: S,
+    future: F,
     #[pin]
-    wait: channel::Receiver<()>,
-    done: bool,
+    interrupt: I,
 }
 
-impl<S: Stream> Stream for AttachedStream<S> {
-    type Item = Tick<S::Item>;
+impl<F, I> Primed<F, I> {
+    pub fn trigger<T>(self, additional_trigger: T) -> Primed<Self, T>
+    where
+        T: Future,
+    {
+        Primed {
+            future: self,
+            interrupt: additional_trigger,
+        }
+    }
+}
+
+impl<F, I, T> Future for Primed<F, I>
+where
+    F: Future<Output = Option<T>>,
+    I: Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if this.interrupt.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        this.future.poll(cx)
+    }
+}
+
+impl<S, I> Stream for Primed<S, I>
+where
+    S: Stream,
+    I: Future,
+{
+    type Item = S::Item;
 
     fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let this = self.project();
-        if *this.done {
+        if this.interrupt.poll(cx).is_ready() {
             return Poll::Ready(None);
         }
-
-        match this.wait.poll_next(cx) {
-            Poll::Ready(Some(())) => {
-                panic!("Nothing should ever be sent here");
-            }
-            Poll::Ready(None) => {
-                *this.done = true;
-                return Poll::Ready(Some(Tick::Boom));
-            }
-            Poll::Pending => (),
-        }
-
-        match this.stream.poll_next(cx) {
-            Poll::Ready(None) => {
-                *this.done = true;
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(x)) => Poll::Ready(Some(Tick::Tock(x))),
-            Poll::Pending => Poll::Pending,
-        }
+        this.future.poll_next(cx)
     }
 }
 
-impl<S: Stream> FusedStream for AttachedStream<S> {
-    fn is_terminated(&self) -> bool {
-        self.done
+// NOTE: Just a specialized Map
+#[pin_project]
+#[must_use = "Futures/streams do nothing without being polled"]
+pub struct MapSome<F>(#[pin] F);
+
+impl<F: Future> Future for MapSome<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        this.0.poll(cx).map(Some)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use super::*;
     use futures_test::assert_stream_done;
+    use futures_test::assert_stream_next;
     use futures_test::future::FutureTestExt;
     use futures_util::StreamExt;
     use futures_util::future as fuf;
@@ -205,8 +236,8 @@ mod tests {
         let bomb = Bomb::new();
         let s = fus::iter(vec![1, 2]);
         let mut s = pin!(bomb.attach_stream(s));
-        assert_future_ready!(unpin s.next(), w => matches!(w.unwrap(), Tick::Tock(1)));
-        assert_future_ready!(unpin s.next(), w => matches!(w.unwrap(), Tick::Tock(2)));
+        assert_future_ready!(unpin s.next(), w => matches!(w, Some(1)));
+        assert_future_ready!(unpin s.next(), w => matches!(w, Some(2)));
         assert_stream_done!(s);
     }
 
@@ -216,10 +247,10 @@ mod tests {
         let switch = bomb.get_switch();
         let s = fus::iter(vec![1, 2]);
         let mut s = pin!(bomb.attach_stream(s));
-        assert_future_ready!(unpin s.next(), w => matches!(w.unwrap(), Tick::Tock(1)));
+        assert_future_ready!(unpin s.next(), match Some(1));
 
         switch.detonate();
-        assert_future_ready!(unpin s.next(), w => matches!(w.unwrap(), Tick::Boom));
+        assert_future_ready!(unpin s.next(), match None);
         assert_stream_done!(s);
     }
 
@@ -229,7 +260,7 @@ mod tests {
         let s = fuf::ready(1);
         let mut s = pin!(bomb.attach_future(s).pending_once());
         assert_future_pending!(s);
-        assert_future_ready!(s, == Tick::Tock(1));
+        assert_future_ready!(s, == Some(1));
     }
 
     #[test]
@@ -239,7 +270,7 @@ mod tests {
         let s = fuf::lazy(|_| panic!("I got polled!"));
         let mut s = pin!(bomb.attach_future(s));
         switch.detonate();
-        assert_future_ready!(s, == Tick::Boom);
+        assert_future_ready!(s, == None);
     }
 
     #[test]
@@ -251,6 +282,94 @@ mod tests {
 
         assert_future_pending!(s);
         switch.detonate();
-        assert_future_ready!(s, == Tick::Boom);
+        assert_future_ready!(s, == None);
+    }
+
+    #[test]
+    fn try_attach_success() {
+        let bomb = Bomb::new();
+        let fut: fuf::Ready<Result<(), ()>> = fuf::ready(Ok(()));
+        let mut s = pin!(bomb.attach_try_future(fut));
+        let _ = assert_future_ready!(s, == Ok(Some(())));
+    }
+
+    #[test]
+    fn try_attach_success_detonated() {
+        let bomb = Bomb::new();
+        bomb.detonate();
+        let fut: fuf::Ready<Result<(), ()>> = fuf::ready(Ok(()));
+        let mut s = pin!(bomb.attach_try_future(fut));
+        let _ = assert_future_ready!(s, == Ok(None));
+    }
+
+    #[test]
+    fn try_attach_error() {
+        let bomb = Bomb::new();
+        let fut: fuf::Ready<Result<(), ()>> = fuf::ready(Err(()));
+        let mut s = pin!(bomb.attach_try_future(fut));
+        let _ = assert_future_ready!(s, == Err(()));
+    }
+
+    #[test]
+    fn try_attach_error_detonated() {
+        let bomb = Bomb::new();
+        bomb.detonate();
+        let fut: fuf::Ready<Result<(), ()>> = fuf::ready(Err(()));
+        let mut s = pin!(bomb.attach_try_future(fut));
+        let _ = assert_future_ready!(s, == Ok(None));
+    }
+
+    #[test]
+    fn chain_triggers_on_future_not_triggered() {
+        let bomb = Bomb::new();
+        let fut = fuf::ready(1);
+        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::pending::<()>()));
+        assert_future_ready!(s, == Some(1));
+    }
+
+    #[test]
+    fn chain_triggers_on_future_additional_not_triggered_but_bomb_is() {
+        let bomb = Bomb::new();
+        bomb.detonate();
+        let fut = fuf::ready(1);
+        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::pending::<()>()));
+        assert_future_ready!(s, == None);
+    }
+
+    #[test]
+    fn chain_triggers_on_future_triggered() {
+        let bomb = Bomb::new();
+        let fut = fuf::ready(1);
+        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::ready(())));
+        assert_future_ready!(s, == None);
+    }
+
+    #[test]
+    fn add_trigger_to_a_stream_interrupts_in_the_middle() {
+        let bomb = Bomb::new();
+        let bomb2 = Bomb::new();
+        let s = fus::iter(vec![1, 2]);
+        let mut s = pin!(
+            bomb.attach_stream(s)
+                .trigger(bomb2.wait())
+                .trigger(fuf::pending::<i32>())
+        );
+        assert_stream_next!(s, 1);
+
+        bomb2.detonate();
+        assert_stream_done!(s);
+    }
+
+    #[test]
+    fn chain_multiple_triggers_results_in_correct_res_type() {
+        let bomb = Bomb::new();
+        let fut = fuf::ready(1);
+        let chain = bomb
+            .attach_future(fut)
+            .trigger(fuf::pending::<()>())
+            .trigger(fuf::pending::<()>());
+        let mut s = pin!(chain);
+        let res: Option<i32> = assert_future_ready!(s);
+        assert_eq!(res, Some(1));
     }
 }

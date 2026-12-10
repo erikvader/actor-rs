@@ -181,9 +181,9 @@ assert_not_impl_any!(Sender<std::rc::Rc<()>>: Send, Sync);
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         if self.active {
-            self.upgrade()
+            self.upgrade_clone()
         } else {
-            self.downgrade()
+            self.downgrade_clone()
         }
     }
 }
@@ -305,12 +305,28 @@ impl<T> Sender<T> {
         self.active
     }
 
-    pub fn downgrade(&self) -> Self {
+    #[must_use = "the clone should be used, this doesn't modify self"]
+    pub fn downgrade_clone(&self) -> Self {
         Self::new_inactive(Arc::clone(&self.shared))
     }
 
-    pub fn upgrade(&self) -> Self {
+    #[must_use = "the clone should be used, this doesn't modify self"]
+    pub fn upgrade_clone(&self) -> Self {
         Sender::new_active(Arc::clone(&self.shared))
+    }
+
+    pub fn downgrade_inplace(&mut self) {
+        if self.active {
+            *self = self.downgrade_clone();
+        }
+        debug_assert!(!self.active);
+    }
+
+    pub fn upgrade_inplace(&mut self) {
+        if !self.active {
+            *self = self.upgrade_clone();
+        }
+        debug_assert!(self.active);
     }
 
     pub fn close(&self) -> bool {
@@ -369,25 +385,28 @@ impl<T> Sender<T> {
     /// will keep the heap non-empty, which prevents a receiver from observing the
     /// closed state — so this future may not resolve until all senders (active or
     /// not) stop sending and a receiver drains the heap.
-    pub fn wait_until_closed(mut self) -> impl Future<Output = ()> {
-        if self.active {
-            self = self.downgrade();
-        }
+    pub fn downgrade_and_wait(&mut self) -> impl Future<Output = ()> {
+        self.downgrade_inplace();
+        self.wait()
+    }
 
-        async move {
-            loop {
-                if self.is_closed() {
-                    break;
-                }
-
-                listener!(self.shared.closed_event => listener);
-
-                if self.is_closed() {
-                    break;
-                }
-
-                listener.await;
+    /// Waits until the channel is closed.
+    ///
+    /// Beware, if this sender is active, then this call could wait forever since it itself is
+    /// keeping the channel open.
+    async fn wait(&self) {
+        loop {
+            if self.is_closed() {
+                break;
             }
+
+            listener!(self.shared.closed_event => listener);
+
+            if self.is_closed() {
+                break;
+            }
+
+            listener.await;
         }
     }
 }
@@ -423,12 +442,12 @@ mod tests {
         assert_future_ready!(pin snd.send(Prio::DEFAULT, 2), match Ok(_));
 
         assert_future_ready!(pin rcv.recv(), match Ok(1));
-        let weak = snd.downgrade();
+        let weak = snd.downgrade_clone();
         drop(snd);
         assert_future_ready!(pin rcv.recv(), match Ok(2));
         assert_future_ready!(pin rcv.recv(), match Err(_));
 
-        let snd2 = weak.upgrade();
+        let snd2 = weak.upgrade_clone();
         assert!(snd2.is_closed());
         assert!(snd2.is_implicitly_closed());
         assert!(!snd2.is_explicitly_closed());
@@ -443,13 +462,13 @@ mod tests {
         assert_future_ready!(pin snd.send(Prio::DEFAULT, 1), match Ok(_));
         snd.close();
         assert_future_ready!(pin snd.send(Prio::DEFAULT, 1), match Err(_));
-        let weak = snd.downgrade();
+        let weak = snd.downgrade_clone();
         drop(snd);
 
         assert_future_ready!(pin rcv.recv(), match Ok(1));
         assert_future_ready!(pin rcv.recv(), match Err(_));
 
-        let snd2 = weak.upgrade();
+        let snd2 = weak.upgrade_clone();
         assert_future_ready!(pin snd2.send(Prio::DEFAULT, 3), match Err(_));
         assert_future_ready!(pin rcv.recv(), match Err(_));
     }
@@ -531,9 +550,9 @@ mod tests {
 
     #[test]
     fn receiver_decides_when_the_channel_is_closed() {
-        let (snd, rcv) = unbounded::<()>();
+        let (mut snd, rcv) = unbounded::<()>();
         assert!(snd.is_active());
-        let mut wait_fut = std::pin::pin!(snd.wait_until_closed());
+        let mut wait_fut = std::pin::pin!(snd.downgrade_and_wait());
         assert_eq!(0, rcv.sender_count());
         assert_future_pending!(wait_fut);
         assert_eq!(0, rcv.sender_count());
@@ -551,7 +570,7 @@ mod tests {
         assert_eq!(rcv.sender_count(), 2);
         assert!(snd2.is_active());
 
-        let inac = snd.downgrade();
+        let inac = snd.downgrade_clone();
         assert_eq!(rcv.sender_count(), 2);
         assert!(!inac.is_active());
         let inac2 = inac.clone();
@@ -571,7 +590,7 @@ mod tests {
     #[test]
     fn inactive_sender_can_send_until_receiver_observes_close() {
         let (snd, rcv) = unbounded::<i32>();
-        let weak = snd.downgrade();
+        let weak = snd.downgrade_clone();
         drop(snd);
         assert_eq!(rcv.sender_count(), 0);
 
@@ -591,7 +610,7 @@ mod tests {
     #[test]
     fn inactive_sender_loses_race_with_receiver() {
         let (snd, rcv) = unbounded::<i32>();
-        let weak = snd.downgrade();
+        let weak = snd.downgrade_clone();
         drop(snd);
         assert_eq!(rcv.sender_count(), 0);
 
@@ -606,9 +625,9 @@ mod tests {
 
     #[test]
     fn wait_until_closed_waits_for_inactive_senders_to_finish() {
-        let (snd, rcv) = unbounded::<i32>();
-        let weak = snd.downgrade();
-        let mut fut = std::pin::pin!(snd.wait_until_closed());
+        let (mut snd, rcv) = unbounded::<i32>();
+        let weak = snd.downgrade_clone();
+        let mut fut = std::pin::pin!(snd.downgrade_and_wait());
         assert_future_pending!(fut);
         assert_eq!(rcv.sender_count(), 0);
 

@@ -10,7 +10,7 @@ use crate::{
         bg_job::Job,
     },
     actor_error, deferred_info_span,
-    kill_switch::{Bomb, Tick},
+    kill_switch::Bomb,
     signals::Interrupt,
 };
 
@@ -110,13 +110,13 @@ impl Stdin {
                 let mut lines = pin!(bomb.attach_stream(source.lines()));
                 while let Some(watch) = lines.next().await {
                     match watch {
-                        Tick::Tock(Ok(line)) => {
+                        Ok(line) => {
                             if send_to.send(Line(line)).await.is_err() {
                                 res = Err(rootcause::report!(StdinError::Closed).attach_span());
                                 break;
                             }
                         }
-                        Tick::Tock(Err(error)) => {
+                        Err(error) => {
                             // NOTE: there are a lot of different recovery strategies, like continuing
                             // with the next line if an utf-8 error occurred, sending a lossy converted
                             // string or the raw bytes, etc. But the simplest and safest option that
@@ -127,14 +127,15 @@ impl Stdin {
                             res = Err(error.context(StdinError::Reader).attach_span());
                             break;
                         }
-                        Tick::Boom => {
-                            tracing::debug!("Interrupted early");
-                            break;
-                        }
                     }
                 }
 
-                tracing::debug!("Exited");
+                if bomb.has_exploded() {
+                    tracing::debug!("Interrupted early");
+                } else {
+                    tracing::debug!("Exited");
+                }
+
                 res
             }
         })

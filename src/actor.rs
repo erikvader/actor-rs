@@ -8,7 +8,7 @@ use crate::{
     actors::adhoc::{AdHoc, AdHocEgg},
     deferred_span::DeferredSpan,
     heart::{self, Heart, PanicError, Rune},
-    kill_switch::{self, Bomb},
+    kill_switch::Bomb,
     signals::{ActorGuard, SigRegistry, StageGuard},
     stream_utils::{YieldPolicy, yield_guard},
 };
@@ -1330,7 +1330,7 @@ mod adr_core {
         }
 
         pub fn downgrade(&self) -> WeakAdrCore<A> {
-            let weak = self.sender.downgrade();
+            let weak = self.sender.downgrade_clone();
             WeakAdrCore {
                 sender: weak,
                 id: self.id,
@@ -1342,8 +1342,8 @@ mod adr_core {
             self.sender.is_closed()
         }
 
-        pub async fn wait_until_closed(self) {
-            self.sender.wait_until_closed().await
+        pub async fn wait_until_closed(mut self) {
+            self.sender.downgrade_and_wait().await
         }
 
         pub(crate) fn is_implicitly_closed(&self) -> bool {
@@ -1472,7 +1472,7 @@ mod adr_core {
 
     impl<A: Actor> WeakAdrCore<A> {
         pub fn upgrade(&self) -> AdrCore<A> {
-            let snd = self.sender.upgrade();
+            let snd = self.sender.upgrade_clone();
             AdrCore {
                 sender: snd,
                 id: self.id,
@@ -2885,6 +2885,9 @@ mod secret_adr {
 // TODO: use tracing and/or metrics crate to collect how full all mailboxes are and present in some
 // way. Could be nice to see where the slow path is, or which actors are slow. Could also be used to
 // more easily tweak mail box sizes.
+// TODO: in the same vein, it would be nice to have som current status reporting for each actor,
+// like if their mailbox is open or not and how many bg_jobs are still running etc. Could be used to
+// debug why an actor doesn't close for example.
 async fn actor_main<P: Hatchable>(
     rcv: channel::Receiver<ErasedDeliverable<P::Actor>>,
     ctl: BaseControl<P::Actor>,
@@ -3158,8 +3161,8 @@ impl Stage {
         self.play_internal(|heart, ex, bomb| {
             block_on(ex.run(async {
                 match bomb.attach_future(heart.wait()).await {
-                    kill_switch::Tick::Tock(res) => res.map_err(Into::into),
-                    kill_switch::Tick::Boom => Err(StageError::Interrupted),
+                    Some(res) => res.map_err(Into::into),
+                    None => Err(StageError::Interrupted),
                 }
             }))
         })
