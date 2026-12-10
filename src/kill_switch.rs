@@ -15,6 +15,8 @@ impl Switch {
     }
 }
 
+// NOTE: this is similar to https://docs.rs/futures/latest/futures/future/struct.Abortable.html, but
+// with a different API.
 #[derive(Clone)]
 pub struct Bomb {
     // RANT: this channel is !Unpin even though it doesn't have to be
@@ -117,8 +119,17 @@ pub struct Primed<F, I> {
     interrupt: I,
 }
 
+// TODO: when chaining, it's weird to have bomb.attach(THE_THING).also_on(blah), it would flow
+// better to say THE_THING.attach_bomb(bomb).also_on(blah). This would require a FutureExt and
+// StreamExt. Maybe doesn't have to be forced to attach a bomb either? The bomb could be skipped if
+// only interrupting when another future resolves is desired.
+// TODO: should there be a variant that also detonates the bomb when resolved? Or should that be
+// handled with the current api as an async block? also_on(async {blah.await; bomb.detonate()})
 impl<F, I> Primed<F, I> {
-    pub fn trigger<T>(self, additional_trigger: T) -> Primed<Self, T>
+    /// Also interrupts this future/stream early when resolved.
+    ///
+    /// Does not detonate the bomb.
+    pub fn also_on<T>(self, additional_trigger: T) -> Primed<Self, T>
     where
         T: Future,
     {
@@ -317,14 +328,16 @@ mod tests {
         let fut: fuf::Ready<Result<(), ()>> = fuf::ready(Err(()));
         let mut s = pin!(bomb.attach_try_future(fut));
         let _ = assert_future_ready!(s, == Ok(None));
+        assert!(bomb.has_exploded());
     }
 
     #[test]
     fn chain_triggers_on_future_not_triggered() {
         let bomb = Bomb::new();
         let fut = fuf::ready(1);
-        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::pending::<()>()));
+        let mut s = pin!(bomb.attach_future(fut).also_on(fuf::pending::<()>()));
         assert_future_ready!(s, == Some(1));
+        assert!(!bomb.has_exploded());
     }
 
     #[test]
@@ -332,16 +345,18 @@ mod tests {
         let bomb = Bomb::new();
         bomb.detonate();
         let fut = fuf::ready(1);
-        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::pending::<()>()));
+        let mut s = pin!(bomb.attach_future(fut).also_on(fuf::pending::<()>()));
         assert_future_ready!(s, == None);
+        assert!(bomb.has_exploded());
     }
 
     #[test]
     fn chain_triggers_on_future_triggered() {
         let bomb = Bomb::new();
         let fut = fuf::ready(1);
-        let mut s = pin!(bomb.attach_future(fut).trigger(fuf::ready(())));
+        let mut s = pin!(bomb.attach_future(fut).also_on(fuf::ready(())));
         assert_future_ready!(s, == None);
+        assert!(!bomb.has_exploded());
     }
 
     #[test]
@@ -351,8 +366,8 @@ mod tests {
         let s = fus::iter(vec![1, 2]);
         let mut s = pin!(
             bomb.attach_stream(s)
-                .trigger(bomb2.wait())
-                .trigger(fuf::pending::<i32>())
+                .also_on(bomb2.wait())
+                .also_on(fuf::pending::<i32>())
         );
         assert_stream_next!(s, 1);
 
@@ -366,8 +381,8 @@ mod tests {
         let fut = fuf::ready(1);
         let chain = bomb
             .attach_future(fut)
-            .trigger(fuf::pending::<()>())
-            .trigger(fuf::pending::<()>());
+            .also_on(fuf::pending::<()>())
+            .also_on(fuf::pending::<()>());
         let mut s = pin!(chain);
         let res: Option<i32> = assert_future_ready!(s);
         assert_eq!(res, Some(1));
